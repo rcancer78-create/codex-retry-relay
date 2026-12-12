@@ -1,0 +1,181 @@
+import { createHash } from 'node:crypto';
+
+// One dispatcher per upstream. Tokens are charged only when a request actually
+// leaves the queue. Two fresh turns may go ahead of the oldest retry.
+export class ModelQueue {
+  pending = [];
+  starts = [];
+  priority = 0;
+  lastDeep = false;
+  until = 0;
+  resume = 0;
+  constructor(rpm, { windowMs = 60000, spacing = 150 } = {}) {
+    this.rpm = rpm;
+    this.windowMs = windowMs;
+    this.spacing = spacing;
+  }
+  cooldown(until) {
+    this.until = Math.max(this.until, until);
+    this.pump();
+  }
+  enqueue({ first, deep = () => false, signal, deadline, dispatch, observe }) {
+    if (signal.aborted) return Promise.resolve('cancelled');
+    return new Promise(resolve => {
+      const job = { first, deep, deadline, dispatch, observe, start: Date.now(), routeMs: 0 };
+      const cancel = () => this.pump();
+      job.signal = signal;
+      job.finish = result => {
+        signal.removeEventListener('abort', cancel);
+        observe(Date.now() - job.start, job.routeMs);
+        resolve(result);
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      this.pending.push(job);
+      this.pump();
+    });
+  }
+  pump() {
+    clearTimeout(this.timer);
+    const now = Date.now();
+    while (this.starts.length && this.starts[0] <= now - this.windowMs) this.starts.shift();
+    const gate = Math.max(this.until, this.resume);
+    this.pending = this.pending.filter(job => {
+      if (job.waitFrom != null) job.routeMs += Math.max(0, Math.min(job.waitTo, now) - job.waitFrom);
+      job.waitFrom = now;
+      job.waitTo = gate;
+      if (job.signal.aborted) job.finish('cancelled');
+      else if (now >= job.deadline) job.finish('hold');
+      else if (this.until >= job.deadline) job.finish('route');
+      else return true;
+      return false;
+    });
+    while (this.pending.length) {
+      const rpmAt = this.rpm && this.starts.length >= this.rpm ? this.starts[0] + this.windowMs : 0;
+      const ready = Math.max(this.until, this.resume, rpmAt);
+      if (now < ready) {
+        const wake = this.pending.reduce((time, j) => Math.min(time, j.deadline), ready);
+        this.timer = setTimeout(() => this.pump(), Math.min(2147483647, wake - now));
+        return;
+      }
+      // Alternate third-or-later attempts with regular traffic when both wait.
+      // Preserve the fresh/second-attempt fairness counter across deep retries.
+      let index = this.lastDeep ? -1 : this.pending.findIndex(j => j.deep());
+      if (index < 0) index = this.pending.findIndex(j => !j.deep() && j.first() === (this.priority < 2));
+      if (index < 0) index = this.pending.findIndex(j => !j.deep());
+      const [job] = this.pending.splice(index < 0 ? 0 : index, 1);
+      const fresh = job.first(), deep = job.deep();
+      if (!job.dispatch()) { job.finish('skip'); continue; }
+      if (this.rpm) this.starts.push(Date.now());
+      this.lastDeep = deep;
+      if (!deep) this.priority = fresh ? Math.min(2, this.priority + 1) : 0;
+      // Include newcomers while the previous cooldown queue is draining.
+      if (job.routeMs || this.resume > now || (this.until && job.start < this.until)) {
+        this.resume = Date.now() + this.spacing;
+      }
+      job.finish('sent');
+    }
+  }
+}
+
+const transientHeaders = new Set(['traceparent', 'tracestate', 'x-request-id', 'x-client-request-id']);
+const bypass = /(?:^|,)\s*(?:no-store|no-cache|private|max-age\s*=\s*0\b)/i;
+export function modelsKey(req, headers, summary = {}) {
+  if (req.method !== 'GET' || req.url.split('?')[0] !== '/models') return null;
+  const reasons = [];
+  if (bypass.test(headers['cache-control'] || '')) reasons.push('request_cache_control');
+  if (headers.pragma) reasons.push('request_pragma');
+  if (headers.range) reasons.push('request_range');
+  if (Object.keys(headers).some(k => k.startsWith('if-'))) reasons.push('conditional');
+  if (reasons.length) {
+    summary.models_cache = 'bypass';
+    summary.cache_reasons = reasons;
+    return null;
+  }
+  // Include the entire query, credentials, account, version and representation.
+  // Only the digest is retained; never print it.
+  const keys = Object.keys(headers).filter(k => !transientHeaders.has(k)).sort();
+  return createHash('sha256').update(JSON.stringify([req.url, keys.map(k => [k, headers[k]])])).digest('hex');
+}
+
+export class ModelsCache {
+  entries = new Map();
+  inflight = new Map();
+  constructor(seconds) { this.ttl = seconds * 1000; }
+  get(key, summary = {}) {
+    const item = this.entries.get(key);
+    if (item && item.until > Date.now()) return item;
+    summary.cache_lookup = item ? 'expired' : 'not_found';
+    this.entries.delete(key);
+    return null;
+  }
+  // The owner streams immediately. Followers wait only for a complete, reusable
+  // representation. A cancelled or uncacheable owner releases all followers.
+  begin(key, res) {
+    let release;
+    const promise = new Promise(resolve => { release = resolve; });
+    this.inflight.set(key, promise);
+    const finish = item => {
+      if (this.inflight.get(key) !== promise) return;
+      this.inflight.delete(key);
+      if (item) {
+        if (this.entries.size >= 8) this.entries.delete(this.entries.keys().next().value);
+        this.entries.set(key, item);
+      }
+      release(item);
+    };
+    res.once('close', () => finish(null));
+    return finish;
+  }
+  capture(r, finish, summary = {}) {
+    if (!finish) return;
+    const h = r.headers;
+    const cc = h.get('cache-control') || '';
+    const vary = (h.get('vary') || '').toLowerCase().split(',').map(x => x.trim());
+    // Only fixed labels enter logs. Never record values of cookies or cache keys.
+    const reject = (...reasons) => {
+      summary.cache_reasons = reasons;
+      finish(null);
+    };
+    const reasons = [];
+    if (r.status !== 200) reasons.push('http_status');
+    if (bypass.test(cc)) {
+      for (const part of cc.toLowerCase().split(',')) {
+        const match = part.trim().match(/^(no-store|no-cache|private|max-age\s*=\s*0\b)/);
+        if (match) reasons.push(match[1].replace(/\s/g, ''));
+      }
+    }
+    if (h.has('set-cookie')) reasons.push('set-cookie');
+    if (h.has('content-range')) reasons.push('content-range');
+    if (h.has('pragma')) reasons.push('pragma');
+    if (vary.some(k => k === '*' || transientHeaders.has(k))) reasons.push('vary');
+    if (!/^application\/json\b/i.test(h.get('content-type') || '')) reasons.push('not_json');
+    if (reasons.length) return reject(...new Set(reasons));
+    const now = Date.now();
+    const age = Math.max(Number(h.get('age') || 0) * 1000, now - (Date.parse(h.get('date')) || now), 0);
+    const max = cc.match(/(?:^|,)\s*max-age\s*=\s*"?(\d+)/i);
+    let ttl = this.ttl;
+    if (max) ttl = Math.min(ttl, Number(max[1]) * 1000 - age);
+    else if (h.has('expires')) ttl = Math.min(ttl, Date.parse(h.get('expires')) - now);
+    if (!(ttl > 0)) return reject('stale');
+    const headers = new Headers(h);
+    for (const k of ['x-request-id','x-oai-request-id','cf-ray','server-timing','traceparent']) headers.delete(k);
+    let size = 0, chunks = [];
+    return {
+      push(value) {
+        if (!chunks) return;
+        size += value.byteLength;
+        if (size > 4 * 1024 * 1024) { chunks = null; reject('too_large'); }
+        else chunks.push(value);
+      },
+      complete() {
+        if (!chunks) return;
+        if (!size) return reject('empty');
+        if (Date.now() >= now + ttl) return reject('stale');
+        const body = Buffer.concat(chunks, size);
+        try { JSON.parse(body.toString('utf8')); } catch { return reject('invalid_json'); }
+        summary.cache_stored = true;
+        finish({ body, headers, until: now + ttl, at: now - age });
+      },
+    };
+  }
+}

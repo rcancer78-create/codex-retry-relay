@@ -1,0 +1,15 @@
+{
+  "name": "codex-retry-relay",
+  "version": "1.0.0",
+  "private": false,
+  "description": "Local HTTP and SSE retry relay for the Codex responses endpoint",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check codex_retry_relay.mjs && node --check relay_policy.mjs && node --check relay_ui.mjs && node --check relay_analysis.mjs && node --check relay_status.mjs"
+  },
+  "license": "MIT"
+}

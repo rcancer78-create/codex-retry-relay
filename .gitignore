@@ -1,0 +1,13 @@
+*.log
+*.log.*
+relay.pid
+*.bak*
+relay.config.json
+research/
+probe_diff.mjs
+probe_identity.mjs
+probe_pause.mjs
+ОТЧЁТ.md
+ИССЛЕДОВАНИЕ_PRO_PLUS.md
+.env
+.env.*
