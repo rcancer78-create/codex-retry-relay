@@ -4,6 +4,8 @@ Codex Retry Relay is a small localhost HTTP and SSE relay for the Codex
 responses endpoint. It keeps transient upstream failures away from the client
 when the server reports an overload before model output starts.
 
+![Codex Retry Relay web-панель](docs/assets/web-panel.png)
+
 The relay is intentionally conservative. It retries only requests that are
 safe to classify as transient, keeps the original request bytes for every
 retry, streams the winning response byte-for-byte, and records timing metadata
