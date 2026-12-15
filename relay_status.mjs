@@ -87,6 +87,8 @@ const history = [];
 let attemptTimeouts = 0;
 const failures = new Map();
 const attempts = new Map();
+const spare = { calls: 0, sent: 0, won: 0 };
+const imageStats = new Map();
 let reachedSecond = 0, finishedSecond = 0, cancelledParallel = 0;
 let lastSignal = null;
 let routeWaits = 0, routeCompleted = 0, routeRecovered = 0;
@@ -140,7 +142,17 @@ for (const l of lines) {
       const reason = s.error_code || (s.outcome === 'completed' ? 'unconfirmed' : s.outcome);
       failures.set(reason, (failures.get(reason) || 0) + 1);
     }
-    if (s.parallel === 1 && s.attempts >= 2) {
+    if (Number.isInteger(s.input_images)) {
+      const key = s.input_images === 0 ? '0' : s.input_images < 4 ? '1–3' : '4+';
+      const g = imageStats.get(key) ?? { calls: 0, sent: 0, refused: 0 };
+      g.calls++; g.sent += s.attempts || 0; g.refused += s.refused || 0;
+      imageStats.set(key, g);
+    }
+    if (s.hedges > 0) {
+      spare.calls++; spare.sent += s.hedges;
+      if (s.won_by_hedge) spare.won++;
+    }
+    if (s.parallel === 1 && !s.hedges && s.attempts >= 2) {
       reachedSecond++;
       if (ok && s.attempts === 2) finishedSecond++;
     }
@@ -203,6 +215,18 @@ console.log(`  завершились ошибкой:       ${total.failed}`);
 if (total.gone) console.log(`  клиент отключился до завершения:    ${total.gone}`);
 if (total.newCalls) {
   console.log(`  запросов к серверу на вызов: ${(total.upstreamReq / total.newCalls).toFixed(1)} (отказов ${total.refusedSum}, оборванных параллельных ${cancelledParallel}; по ${total.newCalls} вызовам с полем refused)`);
+}
+if (spare.calls) console.log(`  Запасные попытки: отправлено ${spare.sent} в ${spare.calls} вызовах, первыми ответили в ${spare.won} (${pct(spare.won, spare.calls)})`);
+if (imageStats.size > 1) for (const key of ['0', '1–3', '4+']) {
+  const g = imageStats.get(key);
+  if (g) console.log(`  Картинок в запросе ${key} · вызовов ${g.calls}, отказов ${g.refused}/${g.sent} (${pct(g.refused, g.sent)})`);
+}
+{
+  const cut = [...observations.values()].filter((x) => x.reason === 'content_timeout' && Number.isFinite(x.last_event_ms));
+  if (cut.length) {
+    const silent = cut.map((x) => x.elapsed_ms - Math.max(x.last_event_ms, x.last_heartbeat_ms ?? 0));
+    console.log(`  Таймауты ожидания вывода: ${cut.length}, из них с сигналами очереди ${cut.filter((x) => x.heartbeats > 0).length}; медиана тишины перед обрывом ${(median(silent) / 1000).toFixed(1)} с`);
+  }
 }
 if (reachedSecond) console.log(`  В последовательном режиме до второй попытки дошло ${reachedSecond}, на ней завершилось ${finishedSecond} (${pct(finishedSecond, reachedSecond)})`);
 for (const [reason, count] of failures) console.log(`  ${reason} — ${count}`);
@@ -270,10 +294,30 @@ for (const [result, g] of groupCounts) {
   console.log(`Тот же ключ кэша за 60 с, первые попытки после ${result === 'output' ? 'вывода' : 'перегрузки'} — перегрузок ${g.refused}/${g.n}`);
 }
 const usageGroups = new Map();
+const byAttempt = new Map(history.map(x => [x.request_id + '/' + x.attempt, x]));
+const retryStats = new Map();
+for (const row of observations.values()) {
+  if (row.attempt < 2) continue;
+  const prev = byAttempt.get(row.request_id + '/' + (row.previous_attempt ?? row.attempt - 1));
+  if (!prev || prev.result !== 'overload' || typeof prev.fast_overload !== 'boolean') continue;
+  const gap = row.retry_gap_ms ?? (row.started - prev.started - prev.elapsed_ms);
+  if (!(gap >= 0)) continue;
+  const key = (prev.fast_overload ? 'быстрый' : 'обычный') + ' отказ, пауза ' +
+    (gap < 1500 ? '<1,5 с' : gap < 3500 ? '1,5–3,5 с' : '≥3,5 с');
+  const g = retryStats.get(key) ?? { n:0, output:0, fast:0 };
+  g.n++;
+  if (row.result === 'output') g.output++;
+  if (row.fast_overload) g.fast++;
+  retryStats.set(key,g);
+}
+for (const [label,g] of retryStats)
+  console.log(`Повторы — ${label}, начало вывода ${g.output}/${g.n}, быстрых отказов ${g.fast}`);
 for (const s of completedUsage) {
   const row = firstById.get(s.request_id);
+  const prev = byAttempt.get(s.request_id + '/' + (s.won_attempt - 1));
   const group = [row?.plan ?? 'прочие', row?.model ?? '—',
-    s.attempts === 1 ? 'сразу' : row?.result === 'overload' ? 'после перегрузки' : 'прочие повторы'].join(' / ');
+    s.attempts === 1 ? 'сразу' : s.parallel === 1 && !s.hedges && prev?.result === 'overload' && typeof prev.fast_overload === 'boolean'
+      ? (prev.fast_overload ? 'после быстрого отказа' : 'после обычного отказа') : 'прочие повторы'].join(' / ');
   if (!usageGroups.has(group)) usageGroups.set(group, []);
   usageGroups.get(group).push(s.uncached_tokens);
 }

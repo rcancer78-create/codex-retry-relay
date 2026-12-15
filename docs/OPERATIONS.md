@@ -85,7 +85,12 @@ Change one policy at a time and compare a similar traffic window.
 4. Use `--respect-retry-after` when the upstream hint is known to be useful.
 5. Enable `--gzip-post` for large request bodies after checking CPU and
    upstream compatibility.
-6. Use `--parallel` or `--hedge-delay` only after measuring the extra
+6. Keep `--hedge-rpm` at `0` unless you are running a measured trial. In a short
+   live trial on 2026-12-13 the spare copy usually failed together with the main
+   attempt, sends per call rose, and attempts with a copy alongside timed out
+   more often. The sample was small and the service was degraded, so this is a
+   caution, not proof. Compare `hedges`, `won_by_hedge` and timeouts.
+7. Use `--parallel` or `--hedge-delay` only after measuring the extra
    upstream traffic.
 
 The default model rotation is disabled. Enable `--rotate` explicitly when

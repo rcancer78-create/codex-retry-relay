@@ -11,3 +11,5 @@ probe_pause.mjs
 ИССЛЕДОВАНИЕ_PRO_PLUS.md
 .env
 .env.*
+node_modules/
+.relay-scn-*/

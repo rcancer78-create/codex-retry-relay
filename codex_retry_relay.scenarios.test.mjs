@@ -22,7 +22,7 @@ const freePort = async () => { const s = http.createServer(); const p = await li
 
 // starts a fake upstream with the given handler and a relay in front of it
 async function setup(t, handler, relayArgs = []) {
-  const work = await mkdtemp(join(tmpdir(), 'codex-relay-scn-'));
+  const work = await mkdtemp(new URL('./.relay-scn-', import.meta.url));
   const script = join(work, 'codex_retry_relay.mjs');
   await copyFile(new URL('./relay_policy.mjs', import.meta.url), join(work, 'relay_policy.mjs'));
   await copyFile(new URL('./relay_ui.mjs', import.meta.url), join(work, 'relay_ui.mjs'));
@@ -87,6 +87,34 @@ test('response.metadata, then overload, then a normal answer: client sees only t
   assert.ok(r.body.includes('response.completed'));
   assert.ok(!r.body.includes('server_is_overloaded'));
 });
+
+test('encrypted reasoning prelude permits retry and preserves the winning prelude', async t => {
+  const frame = n => sse('response.output_item.added', {
+    item: { type: 'reasoning', encrypted_content: `opaque_${n}`, content: [], summary: [] },
+  });
+  const { port, upstream } = await setup(t, (_, res, n) => {
+    res.write(sse('response.created') + frame(n));
+    res.end(n === 1 ? OVERLOAD : OK);
+  });
+  const r = await request(port);
+  assert.equal(upstream.count, 2);
+  assert.equal(r.status, 200);
+  assert.equal(r.body, sse('response.created') + frame(2) + OK);
+});
+
+for (const [label, frame] of [
+  ['visible reasoning', sse('response.output_item.added', {
+    item: { type: 'reasoning', encrypted_content: 'opaque', summary: [{ type: 'summary_text', text: 'Checking' }] },
+  })],
+  ['a tool call', sse('response.output_item.added', { item: { type: 'function_call', name: 'test' } })],
+]) {
+  test(`overload after ${label} stays in the original stream`, async t => {
+    const { port, upstream } = await setup(t, (_, res) => res.end(frame + OVERLOAD));
+    const r = await request(port);
+    assert.equal(upstream.count, 1);
+    assert.equal(r.body, frame + OVERLOAD);
+  });
+}
 
 test('"at capacity" inside answer text is not an overload', async (t) => {
   const { port, upstream } = await setup(t, (req, res) => {
@@ -440,8 +468,81 @@ test('slow headers do not mask fast SSE overload, usage belongs to completed res
   assert.equal(b.secondary_used_pct, 0);
   assert.match(a.cache_group, /^[a-f0-9]{16}$/);
   assert.equal(a.cache_group, b.cache_group);
-  assert.ok(b.started - a.started - a.elapsed_ms >= 350);
+  assert.equal(b.previous_failure, 'fast_overload');
+  assert.equal(b.fast_streak, 1);
+  assert.ok(b.retry_gap_ms >= 1750);
+  assert.equal(s.cached_pct, 87.5);
   assert.ok(!log().includes('SECRET'));
+});
+
+test('optional direct pool reuses a socket after 8 seconds without a timeout hint', async t => {
+  if (!(await import('node:fs')).existsSync(new URL('./node_modules/undici/package.json', import.meta.url))) return t.skip('standalone');
+  const sockets = [];
+  const {port,log} = await setup(t,(req,res)=>{
+    sockets.push(req.socket);
+    req.socket.server.keepAliveTimeout = 16000;
+    res.setHeader('Connection','keep-alive');
+    res.end(OK);
+  });
+  assert.equal((await request(port)).body,OK);
+  await delay(8200);
+  assert.equal((await request(port)).body,OK);
+  assert.equal(sockets[0],sockets[1]);
+  await delay(80);
+  const rows=log().split('\n').filter(l=>l.includes('attempt_summary ')).map(l=>JSON.parse(l.split('attempt_summary ')[1]));
+  assert.ok(rows[1].socket_reused && rows[1].socket_age_ms>=8000);
+});
+
+test('delayed EOF after overload permits reuse without leaking the tail', async t => {
+  const sockets = [];
+  const { port, log } = await setup(t, async (req,res,n) => {
+    sockets.push(req.socket);
+    if (n === 1) { res.write(OVERLOAD); await delay(50); res.end('ignored'); }
+    else res.end(OK);
+  });
+  const body = JSON.stringify({model:'test',prompt_cache_key:'private',input:'x'});
+  assert.equal((await request(port,{body})).body,OK);
+  assert.equal(sockets[0],sockets[1]);
+  await request(port,{body:body+'  '});
+  await delay(100);
+  const s = log().split('\n').filter(l=>l.includes('request_summary ')).map(l=>JSON.parse(l.split('request_summary ')[1])).at(-1);
+  assert.equal(s.bytes_delta,2);
+  assert.ok(s.closed_ms >= s.received_ms);
+  assert.ok(Number.isFinite(s.since_success_ms));
+});
+
+test('closing after completion preserves a reusable socket and one completed summary', async t => {
+  const sockets = [];
+  const {port,log} = await setup(t, async (req,res,n) => {
+    sockets.push(req.socket);
+    res.write(OK);
+    if (n===1) await delay(120);
+    res.end();
+  });
+  await new Promise((resolve,reject)=>{
+    const req=http.request({host:'127.0.0.1',port,path:'/responses',method:'POST'},res=>{
+      res.once('data',()=>{res.destroy();resolve();});
+    });
+    req.on('error',reject);
+    req.end('{"model":"test"}');
+  });
+  await delay(250);
+  const s=summaryOf(log());
+  assert.equal(s.outcome,'completed');
+  assert.equal(s.client_closed_after_completed,true);
+  assert.equal((await request(port)).body,OK);
+  assert.equal(sockets[0],sockets[1]);
+  assert.ok(!log().includes('client gone'));
+});
+
+test('a stalled error tail is aborted promptly', async t => {
+  let closed = false;
+  const {port} = await setup(t, (_,res,n) => {
+    if (n===1) {res.on('close',()=>{closed=true;});res.write(OVERLOAD);}
+    else res.end(OK);
+  });
+  assert.equal((await request(port)).body,OK);
+  assert.ok(closed);
 });
 
 test('--prelude-bytes above 1 MiB is rejected', async () => {
@@ -798,7 +899,7 @@ test('respect retry-after waits on HTTP and preserves SSE if it exceeds hold', a
 });
 
 test('retry budget is shared but first requests are free', async (t) => {
-  const { port, upstream } = await setup(t, (_, res) => res.end(OVERLOAD), ['--retry-burst', '1', '--parallel', '3', '--max', '1']);
+  const { port, upstream } = await setup(t, (_, res) => res.end(OVERLOAD), ['--retry-burst', '1', '--parallel', '3', '--max', '1', '--hold', '1']);
   await Promise.all([request(port), request(port)]);
   assert.equal(upstream.count, 3);
 });
@@ -1073,6 +1174,17 @@ test('web UI, stats JSON, and real-time SSE stream work without contacting upstr
   assert.equal(json.recentRequests[0].model, 'gpt-6.2-sol');
 });
 
+test('dashboard tracks sends even with RPM limiting disabled', async t => {
+  const { port } = await setup(t, (_, res) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.end(OK);
+  }, ['--max-rpm', '0']);
+  await request(port);
+  const { runtime } = JSON.parse((await request(port, { method: 'GET', path: '/_relay/stats' })).body);
+  assert.equal(runtime.rpmMax, 0);
+  assert.equal(runtime.rpmUsed, 1);
+});
+
 test('web UI config API validates, guards CSRF, persists, masks proxy password, resets, and restarts', async t => {
   const { port, relay, log } = await setup(t, (_, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
@@ -1237,7 +1349,7 @@ test('sliding limit charges initial and repeated POST, not GET; queued work expi
   const { port, upstream } = await setup(t, (req, res, n) => {
     if (req.method === 'GET') return res.end('{}');
     res.end(n === 1 ? OVERLOAD : OK);
-  }, ['--max-rpm','2','--hold','2']);
+  }, ['--max-rpm','2','--hold','4']);
   assert.equal((await request(port)).body, OK);
   const queued = request(port);
   assert.equal((await request(port,{method:'GET',path:'/models'})).status, 200);
@@ -1328,4 +1440,185 @@ test('gzip-post preserves original bytes, retries identical compressed body, ski
   assert.equal(summaryOf(log()).req_bytes,Buffer.byteLength(body));
   await request(port);
   assert.equal(upstream.requests[2].headers['content-encoding'],undefined);
+});
+
+// ---- adaptive spare copy (--hedge-rpm)
+const responseSummary = (text) => JSON.parse(text.match(/request_summary (\{.*"path":"\/responses".*\})/)[1]);
+const attemptsOf = (text) => [...text.matchAll(/attempt_summary (\{.*\})/g)].map((m) => JSON.parse(m[1]));
+
+test('--hedge-rpm: a refused call gets a spare copy and the faster one wins', { timeout: 15000 }, async (t) => {
+  const closed = [];
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.on('close', () => { if (!res.writableFinished) closed.push(n); });
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) return res.end(OVERLOAD);
+    if (n === 2) { await delay(8000); if (!res.destroyed) res.end(OVERLOAD); return; }
+    await delay(150);
+    res.end(OK);
+  }, ['--hedge-rpm', '12', '--hedge-delay', '100']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  assert.ok(!r.body.includes('server_is_overloaded'));
+  await delay(400);
+  assert.equal(upstream.count, 3);
+  assert.deepEqual(closed, [2]);
+  const s = responseSummary(log());
+  assert.equal(s.hedges, 1);
+  assert.equal(s.won_by_hedge, true);
+  assert.equal(s.won_attempt, 3);
+  assert.equal(s.refused, 1);
+  assert.equal(attemptsOf(log()).filter((a) => a.hedge).length, 1);
+});
+
+test('--hedge-rpm: no copy before the first refusal and none by default', { timeout: 20000 }, async (t) => {
+  for (const args of [['--hedge-rpm', '12'], []]) {
+    const { port, upstream } = await setup(t, async (req, res, n) => {
+      res.setHeader('content-type', 'text/event-stream');
+      res.write(sse('response.created'));
+      if (args.length === 0 && n === 1) return res.end(OVERLOAD);
+      await delay(700);
+      res.end(OK);
+    }, args);
+    const r = await request(port);
+    assert.ok(r.body.includes('response.completed'));
+    assert.equal(upstream.count, args.length ? 1 : 2);
+  }
+});
+
+test('--hedge-rpm: a busy minute blocks the copy, the ordinary retry still works', { timeout: 15000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) return res.end(OVERLOAD);
+    await delay(1500);
+    res.end(OK);
+  }, ['--hedge-rpm', '2']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  assert.equal(upstream.count, 2);
+  await delay(100);
+  assert.equal(responseSummary(log()).hedges, undefined);
+});
+
+test('--hedge-rpm: when both copies are refused the call goes on, copies do not use up --max', { timeout: 20000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) return res.end(OVERLOAD);
+    if (n <= 3) { await delay(n === 2 ? 2300 : 2200); return res.end(OVERLOAD); }
+    await delay(100);
+    res.end(OK);
+  }, ['--hedge-rpm', '3', '--max', '3']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  assert.equal(upstream.count, 4);
+  await delay(100);
+  const s = responseSummary(log());
+  assert.equal(s.hedges, 1);
+  assert.equal(s.refused, 3);
+});
+
+test('--hedge-rpm: all refused -> give-up returns the overload frame; a leaving client cancels both copies', { timeout: 25000 }, async (t) => {
+  const a = await setup(t, (req, res) => { res.setHeader('content-type', 'text/event-stream'); res.end(OVERLOAD); },
+    ['--hedge-rpm', '12', '--max', '2']);
+  const r = await request(a.port);
+  assert.ok(r.body.includes('server_is_overloaded'));
+  const closed = [];
+  const b = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) return res.end(OVERLOAD);
+    res.on('close', () => closed.push(n));
+  }, ['--hedge-rpm', '12']);
+  const req = http.request({ host: '127.0.0.1', port: b.port, method: 'POST', path: '/responses' });
+  req.on('error', () => {});
+  req.end('{"model":"gpt-6.2-sol"}');
+  await delay(3500);
+  req.destroy();
+  await delay(400);
+  assert.equal(b.upstream.count, 3);
+  assert.deepEqual(closed.sort(), [2, 3]);
+});
+
+test('queue heartbeats do not use up the prelude limit; a timeout records where the stream stopped', { timeout: 20000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) {
+      for (let i = 0; i < 12; i++) { res.write(': keep-alive\n\n' + sse('keepalive')); await delay(10); }
+      return res.end(OVERLOAD);
+    }
+    if (n === 2) { res.write(': keep-alive\n\n'); return; }
+    res.end(OK);
+  }, ['--prelude-events', '4', '--attempt-timeout', '1']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  assert.ok(!r.body.includes('server_is_overloaded'));
+  assert.equal(upstream.count, 3);
+  const [first, second] = attemptsOf(log());
+  assert.equal(first.heartbeats, 24);
+  assert.equal(second.reason, 'content_timeout');
+  assert.equal(second.last_event, 'response.created');
+  assert.equal(second.heartbeats, 1);
+  assert.ok(second.last_heartbeat_ms >= second.last_event_ms);
+});
+
+test('images are counted, their data never reaches the log', async (t) => {
+  const { port, log } = await setup(t, (req, res) => { res.setHeader('content-type', 'text/event-stream'); res.end(OK); });
+  const image_url = 'data:image/png;base64,U0VDUkVUSU1BR0U=';
+  await request(port, { body: JSON.stringify({ model: 'gpt-6.2-sol', input: [
+    { type: 'message', content: [{ type: 'input_text', text: 'x' }, { type: 'input_image', image_url }] },
+    { type: 'function_call_output', output: [{ type: 'input_image', image_url }] },
+    { type: 'function_call_output', output: 'plain' }] }) });
+  await delay(100);
+  const s = responseSummary(log());
+  assert.equal(s.input_images, 2);
+  assert.equal(s.image_bytes, 2 * image_url.length);
+  assert.ok(!log().includes('U0VDUkVU'));
+});
+
+test('config API validates and reports the spare-copy settings', async (t) => {
+  const { port } = await setup(t, (req, res) => res.end());
+  const post = (body) => request(port, { path: '/_relay/config', body: JSON.stringify(body),
+    headers: { 'content-type': 'application/json', 'x-relay-ui': '1', origin: `http://127.0.0.1:${port}` } });
+  assert.equal((await post({ hedgeRpm: -1 })).status, 400);
+  assert.equal((await post({ hedgeRpm: 12, hedgeAfter: 2 })).status, 200);
+  const cfg = JSON.parse((await request(port, { method: 'GET', path: '/_relay/config' })).body);
+  const c = cfg.config ?? cfg;
+  assert.equal(c.hedgeRpm, 12);
+  assert.equal(c.hedgeAfter, 2);
+});
+
+test('the dashboard icon is answered locally', async (t) => {
+  const { port, upstream } = await setup(t, (req, res) => res.end());
+  assert.equal((await request(port, { method: 'GET', path: '/favicon.ico' })).status, 204);
+  assert.equal(upstream.count, 0);
+});
+
+test('--hedge-rpm: a refused main attempt is replaced at once even when there is no room for copies', { timeout: 20000 }, async (t) => {
+  const closed = [], starts = [];
+  let refusedAt;
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    starts[n] = Date.now();
+    res.on('close', () => { if (!res.writableFinished) closed.push(n); });
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) return res.end(OVERLOAD);
+    if (n === 2) { await delay(2300); refusedAt = Date.now(); return res.end(OVERLOAD); }
+    if (n === 3) { await delay(9000); if (!res.destroyed) res.end(OK); return; }
+    await delay(100);
+    res.end(OK);
+  }, ['--hedge-rpm', '3']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  await delay(200);
+  assert.equal(upstream.count, 4);
+  assert.ok(starts[4] - refusedAt < 1500, `replacement waited ${starts[4] - refusedAt} ms`);
+  assert.deepEqual(closed, [3]);
+  const s = responseSummary(log());
+  assert.equal(s.hedges, 1);
+  assert.equal(s.won_attempt, 4);
+  assert.equal(s.won_by_hedge, undefined);
+  assert.equal(s.retries, 2);
 });

@@ -11,5 +11,8 @@
     "test": "node --test",
     "check": "node --check codex_retry_relay.mjs && node --check relay_policy.mjs && node --check relay_ui.mjs && node --check relay_analysis.mjs && node --check relay_status.mjs"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "optionalDependencies": {
+    "undici": "7.30.5"
+  }
 }

@@ -23,9 +23,12 @@
 //
 // usage: node codex_retry_relay.mjs [--port 8787] [--max 15] [--hold 180] [--idle 300] [--rotate] [--rotate-every 3]
 //                                   [--prelude-events 32] [--prelude-bytes 131072] [--parallel 1] [--hedge-delay 0]
-//                                   [--up URL] [--proxy URL]
+//                                   [--hedge-rpm 0] [--hedge-after 1] [--up URL] [--proxy URL]
 // --parallel N: up to N attempts of a model call in flight at once; the first with model output is streamed,
 //   the rest are aborted. --max then counts rounds (N×max attempts). --hedge-delay: extra attempts start this much later.
+// --hedge-rpm N (with --parallel 1): after --hedge-after refusals of a call, send one extra copy next to the
+//   running attempt, but only while fewer than N model calls left in the last minute and nothing is queued (0 = off).
+//   Extra copies are not counted against --max. Every copy is real upstream traffic and may count towards usage.
 // --proxy URL: route all upstream requests through an HTTP/HTTPS proxy (e.g. http://user:pass@host:port).
 // Invalid arguments: message in relay.log, exit code 2.
 // Budget: gives up as soon as EITHER --max attempts OR --hold seconds is exceeded;
@@ -79,7 +82,7 @@ let MODELS_TTL = intArg('models-ttl', 180, 0, 3600);
 const queue = new ModelQueue(MAX_RPM);
 const modelsCache = new ModelsCache(MODELS_TTL);
 let MAX = intArg('max', 15, 1);
-let HOLD = intArg('hold', 180, 1);
+let HOLD = intArg('hold', 240, 1);
 let ROTATE_EVERY = intArg('rotate-every', 3, 1);
 // after the first output event: abort if the upstream sends nothing for this many seconds (0 = off)
 let IDLE = intArg('idle', 300, 0);
@@ -88,6 +91,9 @@ let ROTATE = has('rotate') && !has('no-rotate');
 let PARALLEL = intArg('parallel', 1, 1, 4);
 // extra parallel attempts start this many ms after the first (0 = all at once)
 let HEDGE_DELAY = intArg('hedge-delay', 0, 0, 60000);
+// adaptive second copy: allowed only below this many sends per minute (0 = off) and after this many refusals
+let HEDGE_RPM = intArg('hedge-rpm', 0, 0, 10000);
+let HEDGE_AFTER = intArg('hedge-after', 1, 0, 100);
 const BODY_LIMIT = intArg('body-limit', 64 * 1024 * 1024, 1024, 512 * 1024 * 1024);
 const FRAME_LIMIT = intArg('frame-limit', 8 * 1024 * 1024, 1024, 64 * 1024 * 1024);
 let RESPECT_AFTER = has('respect-retry-after');
@@ -183,7 +189,7 @@ if (has('proxy')) {
     PROXY = null;
   }
 }
-const KNOWN = new Set(['gzip-post', 'suppress-models-etag', 'max-rpm', 'headers-timeout', 'attempt-timeout', 'models-ttl', 'body-limit', 'frame-limit', 'retry-burst', 'respect-retry-after', 'port', 'max', 'hold', 'rotate-every', 'idle', 'prelude-events', 'prelude-bytes', 'up', 'proxy', 'rotate', 'no-rotate', 'parallel', 'hedge-delay']);
+const KNOWN = new Set(['gzip-post', 'suppress-models-etag', 'max-rpm', 'headers-timeout', 'attempt-timeout', 'models-ttl', 'body-limit', 'frame-limit', 'retry-burst', 'respect-retry-after', 'port', 'max', 'hold', 'rotate-every', 'idle', 'prelude-events', 'prelude-bytes', 'up', 'proxy', 'rotate', 'no-rotate', 'parallel', 'hedge-delay', 'hedge-rpm', 'hedge-after']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a.slice(2))) badArgs.push(`unknown option ${a}`);
 const UP_PREFIX = UP?.pathname.replace(/\/$/, '');
 
@@ -234,6 +240,7 @@ const CLI_DEFAULTS = {
   maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
   modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
   max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
   rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
   retryBurst: RETRY_BURST, proxy: PROXY_RAW,
 };
@@ -244,6 +251,7 @@ function currentConfigSnapshot() {
     maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
     modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
     max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
     rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
     retryBurst: RETRY_BURST, pid: process.pid, startedAt: STARTED_AT,
     hasSavedConfig: fs.existsSync(CONFIG_PATH),
@@ -260,6 +268,8 @@ const INT_RULES = {
   idle: [0, 86400],
   parallel: [1, 4],
   hedgeDelay: [0, 60000],
+  hedgeRpm: [0, 10000],
+  hedgeAfter: [0, 100],
   rotateEvery: [1, 100],
   retryBurst: [1, 10000],
 };
@@ -274,6 +284,7 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
     maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
     modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
     max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
     rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
     retryBurst: RETRY_BURST,
   };
@@ -313,6 +324,8 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
   IDLE = next.idle;
   PARALLEL = next.parallel;
   HEDGE_DELAY = next.hedgeDelay;
+  HEDGE_RPM = next.hedgeRpm;
+  HEDGE_AFTER = next.hedgeAfter;
   ROTATE = next.rotate;
   ROTATE_EVERY = next.rotateEvery;
   RESPECT_AFTER = next.respectRetryAfter;
@@ -340,7 +353,7 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
     telemetry.notifyConfigChange();
   }
   if (!silent) {
-    log(`config updated (${persist ? 'saved' : 'loaded'}): proxy=${PROXY_SAFE || 'direct'} parallel=${PARALLEL} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s hold=${HOLD}s max=${MAX} idle=${IDLE}s modelsTtl=${MODELS_TTL}s suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} rotate=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST}`);
+    log(`config updated (${persist ? 'saved' : 'loaded'}): proxy=${PROXY_SAFE || 'direct'} parallel=${PARALLEL} hedgeRpm=${HEDGE_RPM} hedgeAfter=${HEDGE_AFTER} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s hold=${HOLD}s max=${MAX} idle=${IDLE}s modelsTtl=${MODELS_TTL}s suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} rotate=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST}`);
   }
   return { ok: true, config: currentConfigSnapshot() };
 }
@@ -389,7 +402,7 @@ telemetry = new RelayTelemetry({
   },
   getRuntimeState: () => {
     const now = Date.now();
-    const rpmUsed = MAX_RPM ? queue.starts.filter((t) => t > now - queue.windowMs).length : 0;
+    const rpmUsed = queue.starts.filter((t) => t > now - queue.windowMs).length;
     const retryTokens = Math.min(RETRY_BURST, tokens + (performance.now() - refillAt) / 1000);
     return {
       rpmUsed,
@@ -415,6 +428,23 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 });
 // exponential backoff with jitter: ~0.5, 1, 2, 4, 4 ... s
 const backoff = (attempt) => Math.min(500 * 2 ** (attempt - 1), 4000) * (0.75 + Math.random() * 0.5);
+const fastPause = streak => [2000, 4000, 6000, 8000][Math.min(streak, 4) - 1] * (0.9 + Math.random() * 0.2);
+let recentFast = null;
+const groupHistory = new Map();
+// Consume only a short terminal tail. Never delay the next scheduled attempt.
+async function drainTail(reader, ac, limitMs) {
+  const timer = setTimeout(() => ac.abort(), limitMs);
+  try {
+    let bytes = 0;
+    while (bytes <= 65536 && !ac.signal.aborted) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      bytes += value.byteLength;
+    }
+    ac.abort();
+  } catch { ac.abort(); }
+  finally { clearTimeout(timer); }
+}
 
 const DROP = new Set(['transfer-encoding', 'host', 'content-length', 'connection', 'accept-encoding', 'upgrade', 'proxy-connection', 'proxy-authorization']);
 
@@ -597,8 +627,18 @@ function proxyFetch(urlStr, { method, headers, body, signal, timing }) {
 
 // Bind observations to the actual undici request, even when a pooled socket
 // dispatches it from another async context. Never retain request headers.
+// Keep the standalone built-in fetch path available for portable installs.
+const keepAliveMs = 15000;
+let directAgent;
+let agentModule;
+try { agentModule = import.meta.resolve('undici'); }
+catch (error) { if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error; }
+if (agentModule) {
+  const { Agent } = await import(agentModule);
+  directAgent = new Agent({ keepAliveTimeout: keepAliveMs, keepAliveMaxTimeout: keepAliveMs, allowH2: false });
+}
 const dispatchContext = new AsyncLocalStorage();
-const dispatchTimes = new WeakMap(), usedSockets = new WeakSet(), tlsTimes = new WeakMap();
+const dispatchTimes = new WeakMap(), usedSockets = new WeakMap(), tlsTimes = new WeakMap();
 subscribe('net.client.socket', ({ socket }) => {
   if (!socket?.encrypted || !dispatchContext.getStore()) return;
   socket.once('connect', () => {
@@ -617,10 +657,11 @@ subscribe('undici:client:sendHeaders', ({ request, socket }) => {
   timing.socket_reused = usedSockets.has(socket);
   timing.dispatch_ms = Date.now() - timing.started;
   if (!timing.socket_reused) timing.tls_ms = tlsTimes.get(socket) ?? null;
-  usedSockets.add(socket);
+  if (timing.socket_reused) timing.socket_age_ms = Date.now() - usedSockets.get(socket);
+  else usedSockets.set(socket, Date.now());
 });
 const upstreamFetch = (urlStr, opts, timing) => PROXY ? proxyFetch(urlStr, opts)
-  : dispatchContext.run(timing, () => fetch(urlStr, opts));
+  : dispatchContext.run(timing, () => fetch(urlStr, directAgent ? { ...opts, dispatcher: directAgent } : opts));
 
 function upstreamHeaders(req) {
   const out = {};
@@ -698,10 +739,20 @@ function requestParts(parsed, raw) {
   const size = (v) => (v === undefined ? 0 : Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v), 'utf8'));
   if (!parsed) return { req_bytes: raw.length };
   const embedded = Array.isArray(parsed.input) ? parsed.input.filter(x => x?.type === 'additional_tools') : [];
+  // Count images without keeping them: they are resent with every turn.
+  let images = 0, imageBytes = 0;
+  const scan = (v) => {
+    if (Array.isArray(v)) v.forEach(scan);
+    else if (v && typeof v === 'object') {
+      if (v.type === 'input_image') { images++; imageBytes += size(v.image_url); }
+      else { scan(v.content); scan(v.output); }
+    }
+  };
+  scan(parsed.input);
   const embeddedBytes = embedded.reduce((sum, item) => sum + size(item), 0);
   return {
     req_bytes: raw.length, input_bytes: size(parsed.input), tools_bytes: size(parsed.tools) + embeddedBytes,
-    embedded_tools_bytes: embeddedBytes,
+    embedded_tools_bytes: embeddedBytes, input_images: images, image_bytes: imageBytes,
     cache_group: typeof parsed.prompt_cache_key === 'string' && parsed.prompt_cache_key
       ? createHmac('sha256', groupSecret).update(parsed.prompt_cache_key).digest('hex').slice(0, 16) : null,
     instructions_bytes: size(parsed.instructions), input_items: Array.isArray(parsed.input) ? parsed.input.length : null,
@@ -753,6 +804,15 @@ function classify(raw) {
   if (!ev) return { kind: 'noise', type: '' };
   const { type, j, data } = ev;
   if (PRE_EVENT.test(type)) return { kind: 'pre', type, j };
+  // An initial reasoning item can carry opaque state before any visible output.
+  // Keep its original bytes with the prelude until this attempt commits.
+  const item = j?.item;
+  if (type === 'response.output_item.added' && item?.type === 'reasoning' &&
+      typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0 &&
+      (item.summary === undefined || (Array.isArray(item.summary) && item.summary.length === 0)) &&
+      (item.content === undefined || (Array.isArray(item.content) && item.content.length === 0))) {
+    return { kind: 'pre', type, j };
+  }
   if (TEXT_EVENT.test(type)) return { kind: 'content', type, j };
   const errorish = ERROR_EVENT.test(type) || errorObjects(j).some((o) => o !== j);
   if (errorish && isOverload(j, data.join(' '), type)) return { kind: 'overload', type, j, sig: errorSummary(j, data.join(' ')) };
@@ -790,6 +850,8 @@ async function handleHttp(req, res) {
     res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     return res.end(JSON.stringify({ service: 'codex-retry-relay', pid: process.pid, ok: true }));
   }
+  // The dashboard tab asks for an icon; that is not upstream traffic.
+  if (req.method === 'GET' && req.url === '/favicon.ico') { res.writeHead(204, { 'cache-control': 'max-age=86400' }); return res.end(); }
   if (await telemetry.handleHttp(req, res)) return;
   const requestId = randomUUID();
   res.relayId = requestId;
@@ -797,7 +859,7 @@ async function handleHttp(req, res) {
   const elapsed = () => Math.round(performance.now() - receivedAt);
   const receivedAt = performance.now();
   const summary = {
-    request_id: requestId, total_ms: null, first_sse_ms: null, first_text_ms: null, method: req.method, path: req.url.split('?')[0],
+    request_id: requestId, received_ms: Date.now(), total_ms: null, first_sse_ms: null, first_text_ms: null, method: req.method, path: req.url.split('?')[0],
     upstream_request_id: null, response_id: null, attempts: 0, first_event_ms: null,
     response_completed: false, outcome: null, error_code: null,
     commit_reason: null, overload_ms: 0, pause_ms: 0, retry_after_s: null,
@@ -808,6 +870,7 @@ async function handleHttp(req, res) {
   };
   let attempt = 0, cancelledParallel = 0;
   let active = null;
+  let completedCloseTimer;
   const write = async (chunk) => {
     if (clientGone || res.destroyed) return false;
     if (!res.write(chunk)) {
@@ -824,17 +887,27 @@ async function handleHttp(req, res) {
   res.once('close', () => {
     if (!res.writableFinished) {
       clientGone = true;
-      active?.abort();
+      if (summary.response_completed && active) {
+        summary.client_closed_after_completed = true;
+        completedCloseTimer = setTimeout(() => active.abort(), 350);
+      } else active?.abort();
       gone.abort();
       scheduled.abort();
       for (const a of live) a.ac.abort();
     }
+    summary.closed_ms = Date.now();
     summary.total_ms = elapsed();
     if (summary.models_cache === 'miss' && !summary.cache_stored && !summary.cache_reasons)
       summary.cache_reasons = [clientGone ? 'client_gone' : res.statusCode !== 200 ? 'http_status' : 'incomplete'];
     summary.attempts = attempt;
     summary.cancelled_parallel = cancelledParallel;
     summary.outcome ??= clientGone ? 'client_gone_before_completed' : 'upstream_broke';
+    if (summary.cache_group && summary.response_completed) {
+      const state = groupHistory.get(summary.cache_group);
+      if (state) state.success = Date.now();
+    }
+    if (summary.input_tokens > 0 && summary.uncached_tokens != null)
+      summary.cached_pct = Math.round(1000 * summary.cached_tokens / summary.input_tokens) / 10;
     log(`request_summary ${JSON.stringify(summary)}`);
     telemetry.onRequestEnd(summary);
   });
@@ -928,6 +1001,14 @@ async function handleHttp(req, res) {
   const primary = (typeof parsedBody?.model === 'string' && parsedBody.model) || null;
   const rot = rotation(primary);
   if (isModelCall(req)) Object.assign(summary, requestParts(parsedBody, rawBody));
+  if (summary.cache_group) {
+    const key = summary.cache_group, prev = groupHistory.get(key);
+    summary.bytes_delta = prev ? rawBody.length - prev.bytes : null;
+    summary.since_success_ms = prev?.success ? Date.now() - prev.success : null;
+    groupHistory.delete(key);
+    groupHistory.set(key, { bytes: rawBody.length, success: prev?.success });
+    if (groupHistory.size > 1024) groupHistory.delete(groupHistory.keys().next().value);
+  }
 
   trace(`--> ${req.method} ${req.url} ${rawBody.length}B model=${primary || '-'} rotate=${ROTATE ? ROTATE_EVERY : 'off'}${isModelCall(req) && PARALLEL > 1 ? ' parallel=' + PARALLEL : ''}`);
   telemetry.onRequestStart({
@@ -980,6 +1061,10 @@ async function handleHttp(req, res) {
   const WIDTH = isModelCall(req) ? PARALLEL : 1;     // attempts in flight at once (model calls only)
   const canRetry = isModelCall(req) || ['GET', 'HEAD'].includes(req.method);
   const MAX_ATTEMPTS = canRetry ? MAX * WIDTH : 1;                  // --max counts rounds: with --parallel N up to N×max attempts
+  const hedgeRpm = isModelCall(req) && WIDTH === 1 ? HEDGE_RPM : 0;
+  const hedgeAfter = HEDGE_AFTER, hedgeDelay = HEDGE_DELAY;
+  let hedges = 0;                                    // extra copies do not use up --max
+  const spent = () => attempt - hedges >= MAX_ATTEMPTS;
   let winner = null;
   let fastFailures = 0;
   let retryAt = 0;
@@ -1059,13 +1144,21 @@ async function handleHttp(req, res) {
     summary.compress_ms = Math.round(performance.now() - t);
     if (clientGone) return;
   }
-  const runAttempt = async (n) => {
+  const runAttempt = async (n, previous, hedge = false) => {
     const model = ROTATE && isModelCall(req) ? rot[Math.min(Math.floor((n - 1) / ROTATE_EVERY), rot.length - 1)] : primary;
     const body = !hasBody ? undefined : (ROTATE && isModelCall(req) ? withModel(parsedBody, model, rawBody) : modelBody);
     const att = { n, model, ac: new AbortController(), t0: Date.now(), timedOut: false, cancelled: false, requestId: null };
-    const timing = { started: att.t0, proxy_connect_ms: null, headers_ms: null, sse_ms: null };
+    const timing = { started: att.t0, proxy_connect_ms: null, headers_ms: null, sse_ms: null,
+      prelude_events: 0, heartbeats: 0, last_event_ms: null, last_event: null, last_heartbeat_ms: null };
+    att.hedge = hedge;
     const observation = isModelCall(req) ? startObservation(requestId, n, model, summary.gzip_bytes ? rawBody.length : body.length, att.t0) : null;
+    if (observation && previous) Object.assign(observation, {
+      previous_failure: previous.kind, previous_attempt: previous.attempt,
+      retry_gap_ms: att.t0 - previous.at, fast_streak: previous.streak,
+    });
+    if (observation && hedge) observation.hedge = true;
     live.add(att);
+    if (!hedge && summary.refused >= hedgeAfter) armHedge(hedgeDelay);
     const modelCall = isModelCall(req);
     const attemptEnd = modelCall && ATTEMPT_TIMEOUT ? Math.min(deadline, att.t0 + ATTEMPT_TIMEOUT * 1000) : deadline;
     const headersEnd = modelCall && HEADER_TIMEOUT ? Math.min(attemptEnd, att.t0 + HEADER_TIMEOUT * 1000) : attemptEnd;
@@ -1090,9 +1183,12 @@ async function handleHttp(req, res) {
         const attemptRow = {
           ...observation, result, reason, status: r?.status ?? null, elapsed_ms: at - att.t0,
           proxy_connect_ms: timing.proxy_connect_ms, headers_ms: timing.headers_ms, sse_ms: timing.sse_ms,
-          socket_reused: timing.socket_reused ?? null, dispatch_ms: timing.dispatch_ms ?? null, tls_ms: timing.tls_ms ?? null,
+          socket_age_ms: timing.socket_age_ms ?? null, socket_reused: timing.socket_reused ?? null, dispatch_ms: timing.dispatch_ms ?? null, tls_ms: timing.tls_ms ?? null,
           post_sse_ms: timing.sse_ms == null ? null : at - att.t0 - timing.sse_ms,
           fast_overload: o.reason === 'overload' ? !o.slow : null,
+          // where a silent attempt stopped: time of the last service event and of the last queue heartbeat
+          prelude_events: timing.prelude_events, last_event: timing.last_event, last_event_ms: timing.last_event_ms,
+          heartbeats: timing.heartbeats, last_heartbeat_ms: timing.last_heartbeat_ms,
           cache_group: summary.cache_group ?? null,
           ...timing.server,
           retry_after_s: o.ra ?? null, upstream_request_id: att.requestId,
@@ -1207,9 +1303,20 @@ async function handleHttp(req, res) {
             timing.sse_ms = Date.now() - att.t0;
             summary.first_sse_ms ??= elapsed();
           }
+          // Queue heartbeats (": keep-alive", "keepalive") carry nothing. They must not use up the
+          // event limit, or a long upstream queue would commit the stream before the overload arrives.
+          const heartbeat = ev.kind === 'noise' || ev.type === 'keepalive';
+          if (heartbeat) {
+            timing.heartbeats++;
+            timing.last_heartbeat_ms = Date.now() - att.t0;
+          } else {
+            timing.prelude_events++;
+            timing.last_event_ms = Date.now() - att.t0;
+            timing.last_event = /^[a-z_.]{1,60}$/.test(ev.type) ? ev.type : 'other';
+          }
           if (ev.kind === 'overload' && canRetry) {
             lastHttp = null;
-            att.ac.abort();
+            void drainTail(reader, att.ac, 180);
             const took = Date.now() - att.t0;
             lastOverload = { frame: Buffer.concat([...preludeFrames, frame]), requestId: att.requestId };
             const ra = retryAfterOf(ev.j, r.headers);
@@ -1227,7 +1334,7 @@ async function handleHttp(req, res) {
           if (ev.kind === 'content') return win(ev.type, 'content', ev);
           // pre / noise: keep holding, but not forever
           preludeFrames.push(frame);
-          preludeEvents++;
+          if (!heartbeat) preludeEvents++;
           preludeBytes += frame.length;
           if (preludeEvents > PRELUDE_MAX_EVENTS) return win(`prelude limit (${preludeEvents} events, last ${ev.type || 'noise'})`, 'content', ev);
         }
@@ -1249,15 +1356,44 @@ async function handleHttp(req, res) {
 
   // ---- scheduler: keep up to WIDTH attempts in flight; the first one with model output wins
   const racers = new Set();
-  const launch = (delayMs, retry = false) => {
-    const slot = {};
+  // Adaptive copy: at most one next to the running attempt. It is dropped, not queued, when there is no room,
+  // and looked at again every second while that attempt is still undecided.
+  let hedgeTimer = null, wake;
+  let woken = new Promise(resolve => { wake = resolve; });
+  scheduled.signal.addEventListener('abort', () => clearTimeout(hedgeTimer), { once: true });
+  const armHedge = ms => {
+    if (!hedgeRpm) return;
+    clearTimeout(hedgeTimer);
+    hedgeTimer = setTimeout(() => {
+      if (scheduled.signal.aborted || clientGone || winner || stopReason || live.size !== 1 || racers.size !== 1) return;
+      let running;
+      const sent = Date.now() >= retryAt && !(proxyFailure?.until > Date.now()) &&
+        queue.trySpare(hedgeRpm, () => {
+          if (Date.now() >= deadline || !takeRetryToken()) return false;
+          hedges++;
+          summary.hedges = hedges;
+          running = runAttempt(++attempt, null, true);
+          return true;
+        });
+      if (!sent) return armHedge(1000);
+      const slot = { previous: null, hedge: true };
+      slot.p = running.then(result => ({ result, slot }));
+      racers.add(slot);
+      wake();
+    }, ms);
+  };
+  const launch = (delayMs, retry = false, previous = null) => {
+    const slot = { previous };
     slot.p = (async () => {
       if (delayMs > 0) await pause(delayMs);
-      while (!scheduled.signal.aborted && !stopReason && Date.now() < retryAt && Date.now() < deadline)
-        await pause(retryAt - Date.now());
+      while (!scheduled.signal.aborted && !stopReason && Date.now() < deadline) {
+        const wait = retryAt - Date.now();
+        if (wait <= 0) break;
+        await pause(wait);
+      }
       let running;
       const dispatch = () => {
-        if (scheduled.signal.aborted || clientGone || winner || stopReason || attempt >= MAX_ATTEMPTS || Date.now() >= deadline) return false;
+        if (scheduled.signal.aborted || clientGone || winner || stopReason || spent() || Date.now() >= deadline) return false;
         if (proxyFailure?.until > Date.now()) {
           running = { type: 'fatal', reason: proxyFailure.key };
           return false;
@@ -1267,13 +1403,13 @@ async function handleHttp(req, res) {
           return false;
         }
         if (retry) summary.retries++;
-        running = runAttempt(++attempt);
+        running = runAttempt(++attempt, previous);
         return true;
       };
-      if (isModelCall(req) && !stopReason && !winner && attempt < MAX_ATTEMPTS) {
+      if (isModelCall(req) && !stopReason && !winner && !spent()) {
         telemetry.onRequestStage(requestId, { stage: queue.until > Date.now() ? 'cooldown' : 'queued' });
         const state = await queue.enqueue({
-          first: () => attempt === 0, deep: () => retry && attempt >= 2, signal: scheduled.signal, deadline, dispatch,
+          owner: requestId, first: () => attempt === 0, deep: () => retry && attempt >= 2, signal: scheduled.signal, deadline, dispatch,
           observe(ms, route) {
             summary.queue_ms += ms;
             summary.route_wait_ms += route;
@@ -1291,11 +1427,23 @@ async function handleHttp(req, res) {
 
   let finalFail = null;                              // non-retryable answer kept while another attempt may still win
   while (racers.size) {
-    const { result: a, slot } = await Promise.race([...racers].map((x) => x.p));
+    const settled = await Promise.race([...[...racers].map((x) => x.p), woken]);
+    if (!settled) { woken = new Promise(resolve => { wake = resolve; }); continue; }   // a copy joined the race
+    const { result: a, slot } = settled;
     racers.delete(slot);
     if (clientGone) { abortOthers(null); trace(`client gone, stop after ${attempt} attempts`); return; }
     if (a.type === 'skip' || a.type === 'cancelled' || a.type === 'hold') continue;
     if (a.type === 'retry') {
+      const fast = a.reason === 'overload' && !a.slow;
+      const fastStreak = fast ? (slot.previous?.streak ?? 0) + 1 : 0;
+      const previous = { kind: fast ? 'fast_overload' : a.reason, at: Date.now(), attempt: a.n, streak: fastStreak };
+      if (fast) {
+        if (recentFast && recentFast.id !== requestId && previous.at - recentFast.at <= 5000) {
+          queue.retryUntil = previous.at + 1500;
+          summary.fast_wave = true;
+        }
+        recentFast = { id: requestId, at: previous.at };
+      }
       summary.refused++;
       telemetry.onRequestStage(requestId, {
         stage: a.reason === 'route_rate_limit_exceeded' ? 'cooldown' : 'retrying',
@@ -1305,16 +1453,20 @@ async function handleHttp(req, res) {
       if (a.reason === 'route_rate_limit_exceeded') {
         fastFailures = 0;
         if (queue.until >= deadline) stopReason = 'route retry-after exceeds hold';
-        if (!stopReason && attempt < MAX_ATTEMPTS) launch(0, true);
+        if (slot.hedge && racers.size) { armHedge(0); continue; }
+        if (!stopReason && !spent()) launch(0, true, previous);
         continue;
       }
       if (RESPECT_AFTER && a.ra != null) {
         retryAt = Math.max(retryAt, Date.now() + Math.ceil(a.ra * 1000));
         if (retryAt >= deadline) stopReason = 'retry-after exceeds hold';
       }
-      fastFailures = a.slow ? 0 : fastFailures + 1;
-      if (!stopReason && attempt < MAX_ATTEMPTS)
-        launch(a.slow ? 100 + Math.random() * 200 : backoff(fastFailures), true);
+      fastFailures = a.slow || fast ? 0 : fastFailures + 1;
+      // A refused copy is optional: send another only if there is room. A refused main attempt is replaced
+      // through the ordinary queue below, even while its copy is still running.
+      if (slot.hedge && racers.size) { armHedge(fast ? fastPause(fastStreak) : 200); continue; }
+      if (!stopReason && !spent())
+        launch(fast ? fastPause(fastStreak) : a.slow ? 100 + Math.random() * 200 : backoff(fastFailures), true, previous);
       continue;
     }
     if (a.type === 'final' || a.type === 'ended') {
@@ -1335,7 +1487,7 @@ async function handleHttp(req, res) {
   scheduled.abort();
   if (!winner && finalFail && !clientGone) winner = finalFail;
   if (clientGone) { abortOthers(null); return; }
-  if (!winner) return giveUp(stopReason || (attempt >= MAX_ATTEMPTS ? 'max attempts' : 'hold'));
+  if (!winner) return giveUp(stopReason || (spent() ? 'max attempts' : 'hold'));
   abortOthers(winner);
   const w = winner;
   active = w.ac;
@@ -1346,6 +1498,7 @@ async function handleHttp(req, res) {
   }
   summary.upstream_request_id = w.requestId;
   summary.won_attempt = w.n;
+  if (w.hedge) summary.won_by_hedge = true;
 
   if (w.type === 'final') {
     res.statusCode = w.r.status;
@@ -1412,7 +1565,10 @@ async function handleHttp(req, res) {
   summary.first_event_ms = Math.round(performance.now() - receivedAt);
   telemetry.onRequestStage(requestId, { stage: 'streaming', first_event_ms: summary.first_event_ms });
   observeSse(opening);
-  if (!await write(opening)) return;
+  if (!await write(opening)) {
+    if (summary.response_completed) void drainTail(w.reader, w.ac, 350);
+    return;
+  }
   armIdle();
   if (w.kind === 'error' && !summary.outcome) {
     summary.outcome = 'failed';
@@ -1423,19 +1579,29 @@ async function handleHttp(req, res) {
     while (true) {
       const { value, done } = await w.reader.read();
       if (done) break;
-      if (clientGone) { clearTimeout(idleTimer); w.ac.abort(); trace(`attempt ${w.n}: client gone, upstream aborted`); return; }
+      if (clientGone) {
+        if (summary.response_completed) await drainTail(w.reader, w.ac, 350);
+        else w.ac.abort();
+        return;
+      }
       clearTimeout(idleTimer);
       observeSse(value);
-      if (!await write(value)) return;
+      if (!await write(value)) {
+        if (summary.response_completed) await drainTail(w.reader, w.ac, 350);
+        return;
+      }
       armIdle();
     }
   } catch (e) {
-    if (clientGone) { clearTimeout(idleTimer); trace(`attempt ${w.n}: client gone`); return; }
+    if (clientGone) return;
     upstreamBroke = true;
     if (idleFired) trace(`attempt ${w.n}: no data for ${IDLE}s after the first output, upstream aborted`);
     else trace(`attempt ${w.n}: mid-stream ${errText(e)}`);
+  } finally {
+    clearTimeout(idleTimer);
+    clearTimeout(completedCloseTimer);
   }
-  clearTimeout(idleTimer);
+  if (clientGone) return;
   if (upstreamBroke) {
     // abort the HTTP response so the client sees a broken transfer, not a clean (truncated) end
     trace(`attempt ${w.n}: upstream broke mid-stream, aborting client response`);
@@ -1466,7 +1632,7 @@ server.on('clientError', (e, socket) => { try { socket.destroy(); } catch {} });
 const PIDFILE = HERE + 'relay.pid';
 server.listen(PORT, '127.0.0.1', () => {
   try { fs.writeFileSync(PIDFILE, String(process.pid)); } catch {}
-  log(`relay listening on 127.0.0.1:${PORT} pid=${process.pid} up=${UP.href}${PROXY_SAFE ? ' proxy=' + PROXY_SAFE : ''} suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s modelsTtl=${MODELS_TTL}s max=${MAX} hold=${HOLD}s idle=${IDLE ? IDLE + 's' : 'off'} rotateEvery=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST} parallel=${PARALLEL}${PARALLEL > 1 ? ' hedgeDelay=' + HEDGE_DELAY + 'ms' : ''}`);
+  log(`relay listening on 127.0.0.1:${PORT} pid=${process.pid} directKeepAlive=${directAgent ? keepAliveMs + 'ms' : 'builtin'} up=${UP.href}${PROXY_SAFE ? ' proxy=' + PROXY_SAFE : ''} suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s modelsTtl=${MODELS_TTL}s max=${MAX} hold=${HOLD}s idle=${IDLE ? IDLE + 's' : 'off'} rotateEvery=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST} parallel=${PARALLEL}${PARALLEL > 1 || HEDGE_RPM ? ' hedgeDelay=' + HEDGE_DELAY + 'ms' : ''} hedgeRpm=${HEDGE_RPM || 'off'} hedgeAfter=${HEDGE_AFTER}`);
 });
 process.on('exit', () => {
   telemetry?.close();

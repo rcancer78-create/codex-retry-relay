@@ -23,10 +23,12 @@ saved file.
 | `suppressModelsEtag` | boolean | `true` or `false` | `false` |
 | `gzipPost` | boolean | `true` or `false` | `false` |
 | `max` | integer | `1..1000` attempts | `15` |
-| `hold` | integer | `1..3600` seconds | `180` |
+| `hold` | integer | `1..3600` seconds | `240` |
 | `idle` | integer | `0..86400` seconds | `300` |
 | `parallel` | integer | `1..4` attempts | `1` |
 | `hedgeDelay` | integer | `0..60000` milliseconds | `0` |
+| `hedgeRpm` | integer | `0..10000` sends per minute, `0` = off | `0` |
+| `hedgeAfter` | integer | `0..100` refusals | `1` |
 | `rotate` | boolean | `true` or `false` | `false` |
 | `rotateEvery` | integer | `1..100` attempts | `3` |
 | `respectRetryAfter` | boolean | `true` or `false` | `false` |

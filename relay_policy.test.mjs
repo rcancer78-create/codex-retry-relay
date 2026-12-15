@@ -3,6 +3,28 @@ import assert from 'node:assert/strict';
 import { ModelQueue } from './relay_policy.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
+test('a single owner gets one deep retry per three contested slots', async () => {
+  const q = new ModelQueue(0, { spacing: 2 }), sent = [];
+  q.cooldown(Date.now()+50);
+  await Promise.all(['d','d','d','1','2','3','4'].map(owner => q.enqueue({
+    owner, first:()=>owner!=='d', deep:()=>owner==='d', deadline:Date.now()+2000,
+    signal:new AbortController().signal, observe(){}, dispatch(){sent.push(owner);return true;}
+  })));
+  assert.equal(sent.join(''),'d12d34d');
+});
+
+test('retry gate lets fresh calls through and expires queued deadlines', async () => {
+  const q = new ModelQueue(0), events = [];
+  q.retryUntil = Date.now()+120;
+  const retry = enqueue(q,events,'retry',false);
+  const expired = q.enqueue({ first:()=>false, deadline:Date.now()+30, signal:new AbortController().signal,
+    observe(){}, dispatch(){assert.fail('expired retry dispatched');} });
+  await enqueue(q,events,'fresh',true);
+  assert.equal(await expired,'hold');
+  await retry;
+  assert.deepEqual(events.map(x=>x.id),['fresh','retry']);
+});
+
 function enqueue(queue, events, id, first, signal = new AbortController().signal) {
   return queue.enqueue({
     first: () => first, deadline: Date.now() + 3000, signal, observe() {},
@@ -51,4 +73,20 @@ test('third and later attempts alternate with ordinary traffic without starving 
       deadline:Date.now()+2000, signal:new AbortController().signal, observe(){},
       dispatch(){ order.push(id); return true; } })));
   assert.deepEqual(order,['deep1','new1','deep2','new2','deep3','second','deep4','new3']);
+});
+
+test('spare sends use only free room and yield to queued work and cooldowns', async () => {
+  const q = new ModelQueue(3), yes = () => true;
+  assert.equal(q.trySpare(2, yes), true);
+  assert.equal(q.trySpare(2, () => false), false);
+  assert.equal(q.trySpare(2, yes), true);
+  assert.equal(q.trySpare(2, yes), false);
+  assert.equal(q.trySpare(9, yes), true);
+  assert.equal(q.trySpare(9, yes), false);               // never above maxRpm
+  const idle = new ModelQueue(0);
+  idle.until = Date.now() + 1000;
+  assert.equal(idle.trySpare(5, yes), false);
+  idle.until = 0;
+  idle.pending.push({});
+  assert.equal(idle.trySpare(5, yes), false);
 });

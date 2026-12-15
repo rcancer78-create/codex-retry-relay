@@ -1,5 +1,7 @@
 # Codex Retry Relay
 
+[Русская версия](README.ru.md)
+
 Codex Retry Relay is a small localhost HTTP and SSE relay for the Codex
 responses endpoint. It keeps transient upstream failures away from the client
 when the server reports an overload before model output starts.
@@ -30,7 +32,7 @@ without storing request text or authorization values.
   when upstream cache directives allow it.
 - Provides a local English dashboard with live statistics, configuration
   updates, request history, and an event stream.
-- Has no runtime dependencies beyond Node.js.
+- Runs with Node.js alone. The optional Undici dependency enables longer connection reuse.
 
 ## Requirements
 
@@ -41,7 +43,14 @@ without storing request text or authorization values.
 
 ## Quick start
 
-Clone the repository and start the relay with the default upstream.
+Run `npm ci --ignore-scripts` in the project directory to enable the optional
+HTTP/1.1 pool. Direct connections can stay idle for up to 15 seconds.
+The server can close them earlier. The startup log shows
+`directKeepAlive=15000ms` when enabled and `directKeepAlive=builtin` for
+standalone copies. On reused connections `socket_age_ms` measures time since
+the first observed send, including active transfers.
+
+Start the relay with the default upstream.
 
 ```powershell
 node codex_retry_relay.mjs
@@ -140,10 +149,12 @@ validated before the server starts. Invalid values exit with status 2.
 | `--up` | `https://chatgpt.com/backend-api/codex` | Upstream HTTP or HTTPS base URL. |
 | `--proxy` | direct | HTTP or HTTPS proxy. Credentials are accepted in the URL and stored in the local config when saved. |
 | `--max` | `15` | Maximum sequential retry attempts per model call. |
-| `--hold` | `180` s | Total pre-output budget including queue and route waits. |
+| `--hold` | `240` s | Total pre-output budget including queue and route waits. |
 | `--idle` | `300` s | Maximum silence after output starts. `0` disables it. |
 | `--parallel` | `1` | Number of in-flight model attempts. Maximum `4`. |
 | `--hedge-delay` | `0` ms | Delay before starting additional parallel attempts. |
+| `--hedge-rpm` | `0` | With `--parallel 1`, allow one spare copy while fewer than this many model calls left in the last minute. `0` disables it. |
+| `--hedge-after` | `1` | Refusals a call must collect before it may use a spare copy. |
 | `--rotate` | off | Opt in to the built-in model rotation list. The default keeps the requested model. |
 | `--rotate-every` | `3` | Attempts between model rotations when rotation is enabled. |
 | `--max-rpm` | `19` | Sliding 60-second limit for all `POST /responses` sends. `0` disables it. |
@@ -180,10 +191,12 @@ Example configuration
   "suppressModelsEtag": false,
   "gzipPost": false,
   "max": 15,
-  "hold": 180,
+  "hold": 240,
   "idle": 300,
   "parallel": 1,
   "hedgeDelay": 0,
+  "hedgeRpm": 0,
+  "hedgeAfter": 1,
   "rotate": false,
   "rotateEvery": 3,
   "respectRetryAfter": false,
@@ -232,6 +245,12 @@ Useful fields include
 - `request_id` and the first eight characters used to connect attempts to a
   request
 - `attempts`, `retries`, `refused`, `cancelled_parallel`, and `won_attempt`
+- `received_ms` and `closed_ms` record local request boundaries in Unix milliseconds.
+- `cached_pct`, `bytes_delta`, and `since_success_ms` use completion usage and recent cache-group history.
+- `previous_failure`, `previous_attempt`, `fast_streak`, and `retry_gap_ms` link retry decisions to actual dispatches.
+- `hedges` and `won_by_hedge` on requests, and `hedge` on attempts, describe spare copies.
+- `last_event`, `last_event_ms`, `heartbeats`, and `last_heartbeat_ms` show where an attempt went silent.
+- `input_images` and `image_bytes` count images in the request. Image data is never logged.
 - `first_sse_ms`, `first_event_ms`, `first_text_ms`, `queue_ms`, and `total_ms`
 - `overload_ms`, `pause_ms`, `route_wait_ms`, and `retry_after_s`
 - `req_bytes`, `input_bytes`, `tools_bytes`, `instructions_bytes`, and
@@ -240,6 +259,8 @@ Useful fields include
 - `gzip_bytes` and `compress_ms` when request compression is enabled
 - `input_tokens`, `cached_tokens`, `uncached_tokens`, `output_tokens`, and
   `reasoning_tokens` when the completed response reports usage
+
+Fast SSE overloads (under two seconds from the first event) use delays of 2, 4, 6 and then 8 seconds with 10% jitter. Fast rejections of distinct requests within five seconds gate queued retries for up to 1.5 seconds. Fresh requests bypass this gate. Under contention a single turn on its third or later attempt can claim one of three slots. Terminal tails are drained for up to 180 ms after overload and 350 ms on disconnect after completion to allow connection reuse.
 
 Telemetry is diagnostic evidence. A completed response confirms that the
 client stream ended with `response.completed`, but it does not prove that an

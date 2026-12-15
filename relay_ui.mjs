@@ -1,5 +1,5 @@
 // Real-time telemetry store, SSE broadcaster, config/restart API, and
-// self-contained zero-jitter English web UI for Codex Retry Relay.
+// self-contained web UI for Codex Retry Relay.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -9,6 +9,7 @@ const MAX_ATTEMPTS = 6000;
 const MAX_LOGS = 300;
 const MAX_SSE_CLIENTS = 16;
 const MAX_JSON_BODY = 16 * 1024;
+const LOAD_SCALE_WINDOW_MS = 60_000;
 
 const WINDOWS = {
   '15m': 15 * 60_000,
@@ -98,6 +99,7 @@ export class RelayTelemetry {
     this.attempts = [];
     this.logs = [];
     this.active = new Map();
+    this.loadScales = new Map();
     this.clients = new Set();
     this.pushTimer = null;
     this.tickTimer = null;
@@ -150,8 +152,11 @@ export class RelayTelemetry {
     this.tickTimer = setInterval(() => {
       if (!this.clients.size) return;
       const rt = this.getRuntimeState();
-      const busy = this.active.size > 0 || rt.rpmUsed > 0 || rt.queuePending > 0 || rt.routeCooldownMs > 0 || rt.proxyCooldownMs > 0;
-      if (busy || this.lastActiveTick) {
+      const busy = this.active.size > 0 || rt.rpmUsed > 0 || rt.queuePending > 0 || rt.retryTokens < rt.retryBurst ||
+        rt.routeCooldownMs > 0 || rt.proxyCooldownMs > 0;
+      const scaleExpired = this.loadScales.size > 1 &&
+        [...this.loadScales.values()].some(seen => Date.now() - seen >= LOAD_SCALE_WINDOW_MS);
+      if (busy || this.lastActiveTick || scaleExpired) {
         this.lastActiveTick = busy;
         this._broadcastSnapshots();
       } else if (Date.now() - this.lastBroadcastAt >= 15_000) {
@@ -262,6 +267,19 @@ export class RelayTelemetry {
     this.requests.push(entry);
     if (this.requests.length > MAX_REQUESTS) this.requests.shift();
     this._scheduleBroadcast();
+  }
+
+  // Both live counts use the same axis. Keep headroom and retain each observed
+  // range for a minute so a brief dip doesn't immediately rescale the bars.
+  _loadScale(now, pending) {
+    const peak = Math.max(this.active.size, pending);
+    let scale = 8;
+    while (peak > scale * 0.8) scale *= 2;
+    this.loadScales.set(scale, now);
+    for (const [range, seen] of this.loadScales) {
+      if (now - seen >= LOAD_SCALE_WINDOW_MS || seen > now) this.loadScales.delete(range);
+    }
+    return Math.max(...this.loadScales.keys());
   }
 
   snapshot(windowKey = '1h') {
@@ -426,6 +444,7 @@ export class RelayTelemetry {
         overload: b.overload,
         rate429: b.rate429,
         timeout: b.timeout,
+        other: b.other,
         overloadPct: known ? Math.round((1000 * b.overload) / known) / 10 : null,
         ttfoP50: pct(b.ttfo, 0.5),
       };
@@ -450,6 +469,7 @@ export class RelayTelemetry {
       config: cfg,
       runtime: {
         ...rt,
+        loadScale: this._loadScale(now, rt.queuePending),
         uptimeMs: now - cfg.startedAt,
         sseClients: this.clients.size,
       },
@@ -597,12 +617,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     --border-strong: rgba(148, 163, 184, 0.26);
     --text: #f1f5f9;
     --text-sec: #94a3b8;
-    --text-dim: #64748b;
+    --text-dim: #8c9db5;
+    --page-width: 1840px;
     --green: #22c55e;
     --green-soft: rgba(34, 197, 94, 0.14);
     --amber: #f59e0b;
     --amber-soft: rgba(245, 158, 11, 0.15);
-    --rose: #f43f5e;
+    --rose: #ff718a;
     --rose-soft: rgba(244, 63, 94, 0.15);
     --sky: #38bdf8;
     --sky-soft: rgba(56, 189, 248, 0.15);
@@ -624,16 +645,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     --border-strong: rgba(15, 23, 42, 0.20);
     --text: #0f172a;
     --text-sec: #475569;
-    --text-dim: #64748b;
-    --green: #16a34a;
+    --text-dim: #52647b;
+    --green: #13753b;
     --green-soft: rgba(22, 163, 74, 0.12);
-    --amber: #d97706;
+    --amber: #985004;
     --amber-soft: rgba(217, 119, 6, 0.12);
-    --rose: #e11d48;
+    --rose: #bb123e;
     --rose-soft: rgba(225, 29, 72, 0.12);
-    --sky: #0284c7;
+    --sky: #03659a;
     --sky-soft: rgba(2, 132, 199, 0.12);
-    --violet: #7c3aed;
+    --violet: #6d28d9;
     --violet-soft: rgba(124, 58, 237, 0.12);
     --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
   }
@@ -692,7 +713,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     border-bottom: 1px solid var(--border);
   }
   .topbar-inner {
-    max-width: 1480px;
+    max-width: var(--page-width);
     margin: 0 auto;
     padding: 10px 20px;
     display: flex;
@@ -709,7 +730,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     display: grid; place-items: center; color: var(--sky); flex-shrink: 0;
   }
   .brand h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
-  .brand-sub { font-size: 11px; color: var(--text-sec); display: flex; align-items: center; gap: 8px; }
+  .brand-sub { font-size: 11px; color: var(--text-sec); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
   .live-pill {
     display: inline-flex; align-items: center; gap: 6px;
     padding: 2px 9px; border-radius: 999px;
@@ -745,7 +766,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   /* Main Container */
   .wrap {
-    max-width: 1480px;
+    max-width: var(--page-width);
     margin: 0 auto;
     padding: 14px 20px 36px;
     display: flex;
@@ -753,25 +774,23 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     gap: 14px;
   }
 
-  /* Config Strip — single non-jumping row */
+  /* Config strip */
   .config-strip {
     display: flex;
     align-items: center;
     gap: 7px;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
     min-height: 28px;
     font-size: 11.5px;
     color: var(--text-sec);
   }
-  .config-strip::-webkit-scrollbar { display: none; }
   .cfg-chip {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 3px 8px; background: var(--card);
     border: 1px solid var(--border); border-radius: 6px;
-    white-space: nowrap; flex-shrink: 0;
+    max-width: 100%;
   }
-  .cfg-chip strong { color: var(--text); font-weight: 600; font-family: var(--mono); }
+  .cfg-chip strong { color: var(--text); font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
   .cfg-chip.saved { border-color: rgba(56, 189, 248, 0.4); color: var(--sky); }
 
   /* Alert Banner */
@@ -788,7 +807,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .alert-banner.show { display: flex; }
   .alert-banner.warn { background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.35); }
-  .alert-left { display: flex; align-items: center; gap: 10px; font-weight: 600; }
+  .alert-banner.healthy { background: var(--green-soft); border-color: rgba(34, 197, 94, 0.35); }
+  .alert-banner.healthy .warning-icon, .alert-banner:not(.healthy) .healthy-icon { display: none; }
+  .alert-left svg, .card-title svg { flex-shrink: 0; }
+  .alert-banner.info { background: var(--sky-soft); border-color: rgba(56, 189, 248, 0.35); }
+  .alert-left { display: flex; align-items: center; gap: 10px; font-weight: 600; overflow-wrap: anywhere; }
+  .health-detail { font-size: 11.5px; font-weight: 500; color: var(--text-sec); }
 
   /* Cards */
   .card {
@@ -801,19 +825,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   .card-head {
     display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; margin-bottom: 12px; min-height: 20px;
+    gap: 8px; margin-bottom: 12px; min-height: 20px; flex-wrap: wrap;
   }
   .card-title {
     font-size: 12px; font-weight: 600; text-transform: uppercase;
     letter-spacing: 0.05em; color: var(--text-sec);
-    display: flex; align-items: center; gap: 7px; white-space: nowrap;
+    display: flex; align-items: center; gap: 7px;
   }
   .card-meta { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
 
   /* Row 1: Fixed-Height Live Ops (zero vertical jump!) */
   .ops-grid {
     display: grid;
-    grid-template-columns: 360px 1fr;
+    grid-template-columns: clamp(378px, 26%, 450px) minmax(0, 1fr);
     gap: 14px;
     align-items: stretch;
   }
@@ -824,19 +848,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     grid-template-columns: 140px 1fr;
     gap: 14px;
     align-items: center;
-    height: 124px;
+    min-height: 124px;
   }
   .gauge-box { position: relative; width: 140px; height: 96px; display: grid; place-items: center; }
   .gauge-val { position: absolute; bottom: 6px; text-align: center; }
+  .gauge-box.unlimited .gauge-val { position: static; grid-area: 1 / 1; }
+  .gauge-box.unlimited svg { display: none; }
   .gauge-big { font-size: 24px; font-weight: 700; line-height: 1.05; }
   .gauge-lbl { font-size: 11px; color: var(--text-sec); }
 
   .rt-meters { display: flex; flex-direction: column; gap: 9px; }
   .meter-row { display: flex; flex-direction: column; gap: 4px; }
-  .meter-top { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-sec); }
+  .meter-top { display: flex; flex-wrap: wrap; justify-content: space-between; column-gap: 6px; font-size: 11.5px; color: var(--text-sec); }
   .meter-top strong { color: var(--text); font-family: var(--mono); }
+  .meter-top .scale { margin-right: auto; }
+  .scale { color: var(--text-dim); font-size: 10.5px; white-space: nowrap; font-weight: 400; text-transform: none; letter-spacing: normal; }
   .bar-track { height: 6px; background: var(--muted-bg); border-radius: 99px; overflow: hidden; }
   .bar-fill { height: 100%; border-radius: 99px; transition: width 220ms ease, background 220ms ease; }
+  @media (prefers-reduced-motion: reduce) { .bar-fill { transition: none; } }
 
   /* Active In-flight — FIXED HEIGHT so page never shifts when requests start/end */
   .active-list {
@@ -871,19 +900,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     flex-shrink: 0;
   }
   .active-item strong { text-align: right; }
-  @media (max-width: 760px) {
-    .active-item { grid-template-columns: 70px 96px 1fr 56px; }
-    .active-hide-sm { display: none; }
-  }
 
-  /* Row 2: Fixed-Height 6 KPI Cards */
+  /* Keep room for two lines of telemetry, growing the entire row if needed. */
   .kpi-grid {
     display: grid;
-    grid-template-columns: repeat(6, 1fr);
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px;
   }
-  @media (max-width: 1280px) { .kpi-grid { grid-template-columns: repeat(3, 1fr); } }
-  @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 1230px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .kpi {
     background: var(--card);
     border: 1px solid var(--border);
@@ -891,17 +916,20 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     box-shadow: var(--shadow);
     padding: 13px 14px;
     display: flex; flex-direction: column; gap: 4px;
-    position: relative; overflow: hidden;
-    height: 104px;
+    position: relative; overflow: hidden; overflow-wrap: anywhere;
+    min-height: 112px;
   }
   .kpi::before {
     content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
     background: var(--kpi-accent, transparent); opacity: 0.75;
   }
-  .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-sec); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .kpi-value { font-size: 23px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; margin-top: 1px; white-space: nowrap; }
-  .kpi-sub { font-size: 11px; color: var(--text-sec); display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: auto; line-height: 1.35; max-height: 32px; overflow: hidden; }
-  .kpi-sub span { white-space: nowrap; }
+  .kpi-label { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-sec); }
+  .kpi-value { font-size: 23px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; margin-top: 1px; }
+  .kpi-sub { font-size: 11px; color: var(--text-sec); display: flex; flex-wrap: wrap; gap: 2px 8px; margin-top: auto; line-height: 1.35; }
+  @media (min-width: 1600px) {
+    .kpi-label, .kpi-sub, .card-meta, .config-strip { font-size: 12px; }
+    .kpi { min-height: 116px; }
+  }
 
   /* Row 3: Matched-Height Charts */
   .charts-grid {
@@ -917,8 +945,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .leg-swatch { width: 9px; height: 9px; border-radius: 2px; }
   .leg-line { width: 14px; height: 2px; border-radius: 2px; }
 
-  .chart-shell { position: relative; width: 100%; height: 284px; }
-  .chart-shell svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .chart-shell { position: relative; width: 100%; height: 284px; overflow: clip; }
+  .chart-shell svg { width: 100%; height: 100%; display: block; }
   .tooltip {
     position: absolute; pointer-events: none; z-index: 20;
     background: var(--bg-elev); border: 1px solid var(--border-strong);
@@ -934,22 +962,26 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   /* Right analytics column — stable vertical sizing */
   .sub-section + .sub-section { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
   .sub-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); margin-bottom: 8px; }
-  .wf-list { display: flex; flex-direction: column; gap: 7px; }
-  .wf-row { display: grid; grid-template-columns: 106px 1fr 104px; align-items: center; gap: 10px; font-size: 11.5px; }
+  .sub-title:has(.scale) { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; }
+  .wf-list, .funnel-grid {
+    display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content;
+    gap: 6px 10px; font-size: 11.5px;
+  }
+  .wf-row, .funnel-row {
+    display: grid; grid-column: 1 / -1; grid-template-columns: subgrid;
+    align-items: center; min-height: 18px; white-space: nowrap;
+  }
   .wf-lbl { color: var(--text-sec); white-space: nowrap; }
   .wf-val { text-align: right; color: var(--text); font-family: var(--mono); white-space: nowrap; }
-
-  .funnel-grid { display: flex; flex-direction: column; gap: 6px; }
-  .funnel-row { display: grid; grid-template-columns: 54px 1fr 122px; align-items: center; gap: 10px; font-size: 11.5px; height: 18px; }
 
   .pill-row { display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; align-items: center; }
   .mini-pill {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 2px 8px; border-radius: 999px;
     background: var(--bg-elev); border: 1px solid var(--border);
-    font-size: 11px; color: var(--text-sec); white-space: nowrap;
+    font-size: 11px; color: var(--text-sec); max-width: 100%; overflow-wrap: anywhere;
   }
-  .mini-pill strong { color: var(--text); font-family: var(--mono); }
+  .mini-pill strong { color: var(--text); font-family: var(--mono); flex-shrink: 0; }
 
   /* Badges */
   .badge {
@@ -988,7 +1020,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   }
   table {
     width: 100%;
-    min-width: 980px;
+    min-width: 1180px;
     border-collapse: collapse;
     table-layout: fixed;
     font-size: 12px;
@@ -999,10 +1031,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     font-weight: 600; font-size: 11px; text-transform: uppercase;
     letter-spacing: 0.04em; text-align: left;
     padding: 8px 10px; border-bottom: 1px solid var(--border);
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    white-space: normal;
   }
   tbody tr { border-bottom: 1px solid var(--border); transition: background 100ms ease; }
   tbody tr.clickable { cursor: pointer; }
+  tbody tr.clickable:focus-visible { outline: 2px solid var(--sky); outline-offset: -2px; }
   tbody tr.clickable:hover { background: var(--card-hover); }
   tbody td {
     padding: 7px 10px;
@@ -1020,6 +1053,20 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     white-space: pre-wrap; word-break: break-all;
   }
   .detail-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+  .detail-layout { display: grid; grid-template-columns: minmax(260px, 0.9fr) minmax(280px, 1.1fr); gap: 14px; }
+  .detail-section { min-width: 0; }
+  .detail-section-title { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-dim); margin-bottom: 7px; }
+  .attempt-timeline { display: flex; flex-direction: column; gap: 6px; }
+  .attempt-step { display: grid; grid-template-columns: 30px 1fr auto; gap: 8px; align-items: center; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--card); }
+  .attempt-step .step-num { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 11px var(--mono); background: var(--muted-bg); color: var(--text-sec); }
+  .attempt-step .step-main { min-width: 0; }
+  .attempt-step .step-main strong { display: block; font-size: 12px; overflow-wrap: anywhere; }
+  .attempt-step .step-main span { display: block; color: var(--text-dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attempt-step .step-time { text-align: right; font: 11px var(--mono); color: var(--text-sec); }
+  .attempt-step.ok .step-num { background: var(--green-soft); color: var(--green); }
+  .attempt-step.warn .step-num { background: var(--amber-soft); color: var(--amber); }
+  .attempt-step.err .step-num { background: var(--rose-soft); color: var(--rose); }
+  @media (max-width: 760px) { .detail-layout { grid-template-columns: 1fr; } }
 
   /* Live Log */
   .log-box {
@@ -1046,15 +1093,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   .drawer {
     position: fixed; top: 0; right: 0; bottom: 0; z-index: 70;
-    width: min(460px, 100vw);
+    width: min(490px, 100%);
     background: var(--bg-elev);
     border-left: 1px solid var(--border-strong);
     box-shadow: -12px 0 40px rgba(0, 0, 0, 0.5);
     display: flex; flex-direction: column;
     transform: translateX(102%);
-    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    visibility: hidden;
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s 200ms;
   }
-  .drawer.open { transform: translateX(0); }
+  .drawer.open { transform: translateX(0); visibility: visible; transition-delay: 0s; }
+  html:has(.scrim.open) { overflow: hidden; }
   .drawer-head {
     padding: 14px 18px;
     border-bottom: 1px solid var(--border);
@@ -1072,7 +1121,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     display: flex; flex-direction: column; gap: 8px;
   }
   .foot-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .foot-right { display: flex; gap: 8px; }
+  .foot-right { display: flex; gap: 8px; flex-wrap: wrap; margin-left: auto; justify-content: flex-end; }
 
   .form-sec { display: flex; flex-direction: column; gap: 10px; }
   .form-sec-title {
@@ -1081,9 +1130,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     padding-bottom: 4px; border-bottom: 1px solid var(--border);
   }
   .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field-grid label { flex: 1; align-items: flex-end; gap: 4px; }
   .field.full { grid-column: 1 / -1; }
   .field label { font-size: 11.5px; font-weight: 500; color: var(--text-sec); display: flex; justify-content: space-between; }
+  .field.full label { flex-wrap: wrap; gap: 4px; }
   .field label span { color: var(--text-dim); font-family: var(--mono); font-size: 10.5px; }
   .field input[type="number"], .field input[type="text"] {
     width: 100%; background: var(--bg); color: var(--text);
@@ -1134,10 +1185,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     border-radius: var(--radius);
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
     padding: 18px;
-    opacity: 0; pointer-events: none;
-    transition: opacity 150ms ease, transform 150ms ease;
+    opacity: 0; pointer-events: none; visibility: hidden;
+    transition: opacity 150ms ease, transform 150ms ease, visibility 0s 150ms;
   }
-  .modal.open { opacity: 1; pointer-events: auto; transform: translate(-50%, -50%) scale(1); }
+  .modal.open { opacity: 1; pointer-events: auto; visibility: visible; transition-delay: 0s; transform: translate(-50%, -50%) scale(1); }
   .modal h3 { margin: 0 0 8px; font-size: 15px; font-weight: 650; }
   .modal p { margin: 0 0 14px; color: var(--text-sec); font-size: 12.5px; }
   .modal-warn {
@@ -1145,7 +1196,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     background: var(--amber-soft); border: 1px solid rgba(245, 158, 11, 0.35);
     color: var(--amber); font-size: 12px; font-weight: 500;
   }
-  .modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+  .modal-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .dirty-note { display: none; align-items: center; gap: 6px; color: var(--amber); font-size: 11px; }
+  .dirty-note.show { display: inline-flex; }
+  .field label .restart-badge { color: var(--amber); font-family: var(--sans); font-size: 10px; }
+  .chart-data { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 7px; }
+  .chart-data summary { cursor: pointer; color: var(--text-sec); font-size: 11px; }
+  #timelineTable { max-height: 250px; overflow: auto; margin-top: 7px; }
+  .chart-data table { min-width: 100%; width: auto; table-layout: auto; font-size: 11px; }
+  .chart-data th { white-space: nowrap; }
+  .chart-data th, .chart-data td { padding: 4px 6px; text-align: right; border-bottom: 1px solid var(--border); }
+  .chart-data th:first-child, .chart-data td:first-child { text-align: left; }
+  .sr-only { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 
   /* Toast */
   .toast {
@@ -1167,6 +1229,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .right { text-align: right; }
   .muted { color: var(--text-sec); }
   .dim { color: var(--text-dim); }
+  @media (max-width: 760px) {
+    .topbar { position: static; }
+    .topbar-inner, .wrap { padding-inline: 12px; }
+    .card, .kpi { padding: 12px; }
+    .ops-grid, .charts-grid { grid-template-columns: minmax(0, 1fr); }
+    .gauge-wrap { gap: 6px; }
+    .alert-banner { flex-wrap: wrap; gap: 4px; overflow-wrap: anywhere; }
+    .chart-legend { gap: 5px 10px; }
+    .active-item { grid-template-columns: auto 1fr auto; gap: 5px 10px; }
+    .active-hide-sm { display: none; }
+    .active-item .badge { justify-self: start; }
+    .active-item > :nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
+    .active-item strong { grid-column: 3; grid-row: 1; }
+    .active-empty { padding: 12px; }
+    .radar-dot { flex-shrink: 0; }
+    .filter-bar, .filter-bar .seg, .quick-row { flex-wrap: wrap; }
+  }
+  @media (max-width: 420px) {
+    .field-grid { grid-template-columns: 1fr; }
+    .drawer-head, .drawer-body, .drawer-foot { padding-inline: 12px; }
+    .kpi-value { font-size: 20px; }
+    .gauge-wrap { grid-template-columns: 1fr; }
+    .gauge-box { justify-self: center; }
+    .wf-row .bar-track, .funnel-row .bar-track { grid-column: 1 / -1; grid-row: 2; }
+    .wf-row .wf-val, .funnel-row .right { grid-column: 3; }
+  }
 </style>
 </head>
 <body>
@@ -1180,7 +1268,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         </svg>
       </div>
       <div>
-        <h1>Codex Retry Relay</h1>
+        <h1 data-i18n="brand">Codex Retry Relay</h1>
         <div class="brand-sub">
           <span id="livePill" class="live-pill offline"><span class="dot"></span><span id="liveLabel">CONNECTING</span></span>
           <span id="updatedAt" class="mono">Waiting for stream...</span>
@@ -1189,32 +1277,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <div class="controls">
-      <div class="seg" role="group" aria-label="Time window">
+       <div class="seg" role="group" aria-label="Time window" data-i18n-aria="timeWindow">
         <button data-win="15m">15m</button>
         <button data-win="1h" class="active">1h</button>
         <button data-win="6h">6h</button>
         <button data-win="24h">24h</button>
-        <button data-win="all">All</button>
+        <button data-win="all" data-i18n="all">All</button>
       </div>
-      <button id="settingsBtn" title="Configure relay parameters (S)">
+       <button id="settingsBtn" title="Configure relay parameters (S)" data-i18n-title="settingsTitle">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
-        <span>Settings</span>
+         <span data-i18n="settings">Settings</span>
       </button>
-      <button id="restartBtn" class="btn-warn" title="Restart relay process">
+       <button id="restartBtn" class="btn-warn" title="Restart relay process" data-i18n-title="restartTitle">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>
-        <span>Restart</span>
+         <span data-i18n="restart">Restart</span>
       </button>
-      <button id="pauseBtn" aria-pressed="false" title="Pause / Resume live updates (P)">
+       <button id="pauseBtn" aria-pressed="false" title="Pause / Resume live updates (P)" data-i18n-title="pauseTitle">
         <svg id="pauseIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
-        <span id="pauseText">Pause</span>
+         <span id="pauseText" data-i18n="pause">Pause</span>
       </button>
-      <button id="exportBtn" title="Download current telemetry JSON">
+       <button id="exportBtn" title="Download current telemetry JSON" data-i18n-title="jsonTitle">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-        <span>JSON</span>
+         <span data-i18n="json">JSON</span>
       </button>
+       <button id="reportBtn" title="Download incident report" data-i18n-title="reportTitle">
+         <span aria-hidden="true">▤</span><span data-i18n="report">Report</span>
+       </button>
+       <button id="langBtn" title="Switch language" aria-label="Switch language">RU</button>
       <button id="themeBtn" title="Toggle light / dark theme (T)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
-        <span id="themeText">Light</span>
+         <span id="themeText" data-i18n="light">Light</span>
       </button>
     </div>
   </div>
@@ -1225,10 +1317,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   <div id="alertBanner" class="alert-banner" role="status" aria-live="polite">
     <div class="alert-left">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
-      <span id="alertText"></span>
+      <svg class="healthy-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--green)" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+      <svg class="warning-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+       <span id="alertText"></span>
     </div>
-    <span id="alertRight" class="mono"></span>
+       <span id="alertRight" class="mono"></span>
   </div>
 
   <!-- Row 1: Real-Time Ops -->
@@ -1237,36 +1330,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="card-head">
         <div class="card-title">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-          Live Capacity &amp; Queue
+           <span data-i18n="capacity">Live Capacity &amp; Queue</span>
         </div>
         <span id="rtClients" class="card-meta mono">1 viewer</span>
       </div>
       <div class="gauge-wrap">
-        <div class="gauge-box">
-          <svg width="140" height="96" viewBox="0 0 140 96" aria-label="Requests per minute gauge">
+        <div class="gauge-box unlimited" id="rpmGauge">
+          <svg width="140" height="96" viewBox="0 0 140 96" aria-hidden="true">
             <path d="M 16 82 A 54 54 0 0 1 124 82" fill="none" stroke="var(--muted-bg)" stroke-width="11" stroke-linecap="round"></path>
-            <path id="rpmArc" d="M 16 82 A 54 54 0 0 1 124 82" fill="none" stroke="var(--green)" stroke-width="11" stroke-linecap="round" stroke-dasharray="170" stroke-dashoffset="170"></path>
+            <path id="rpmArc" d="M 16 82 A 54 54 0 0 1 124 82" pathLength="100" fill="none" stroke="var(--green)" stroke-width="11" stroke-linecap="round" stroke-dasharray="100" stroke-dashoffset="100"></path>
           </svg>
           <div class="gauge-val">
-            <div id="rpmValue" class="gauge-big num">0</div>
-            <div id="rpmCap" class="gauge-lbl mono">/ 19 RPM</div>
+            <div id="rpmValue" class="gauge-big num">—</div>
+            <div id="rpmCap" class="gauge-lbl mono">RPM</div>
           </div>
         </div>
         <div class="rt-meters">
           <div class="meter-row">
-            <div class="meter-top"><span>Queue Depth</span><strong id="mQueue">0</strong></div>
+             <div class="meter-top" data-i18n-title="queueHint"><span data-i18n="queueDepth">Queue Depth</span><span class="scale" id="sQueue"></span><strong id="mQueue">—</strong></div>
             <div class="bar-track"><div id="bQueue" class="bar-fill" style="width:0%;background:var(--violet)"></div></div>
           </div>
           <div class="meter-row">
-            <div class="meter-top"><span>Retry Tokens</span><strong id="mTokens">30 / 30</strong></div>
-            <div class="bar-track"><div id="bTokens" class="bar-fill" style="width:100%;background:var(--sky)"></div></div>
+             <div class="meter-top"><span data-i18n="retryTokens">Retry Tokens</span><strong id="mTokens">—</strong></div>
+            <div class="bar-track"><div id="bTokens" class="bar-fill" style="width:0%;background:var(--sky)"></div></div>
           </div>
           <div class="meter-row">
-            <div class="meter-top"><span>In-Flight Turns</span><strong id="mInflight">0</strong></div>
+             <div class="meter-top" data-i18n-title="inflightHint"><span data-i18n="inflight">In-Flight Turns</span><span class="scale" id="sInflight"></span><strong id="mInflight">—</strong></div>
             <div class="bar-track"><div id="bInflight" class="bar-fill" style="width:0%;background:var(--green)"></div></div>
           </div>
           <div class="meter-row">
-            <div class="meter-top"><span>Models Cache</span><strong id="mCache">0 entries</strong></div>
+             <div class="meter-top"><span data-i18n="modelsCache">Models Cache</span><strong id="mCache">0 entries</strong></div>
           </div>
         </div>
       </div>
@@ -1276,12 +1369,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="card-head">
         <div class="card-title">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-          Active In-Flight Requests
+           <span data-i18n="activeRequests">Active In-Flight Requests</span>
         </div>
         <span id="activeCount" class="card-meta mono">0 active</span>
       </div>
       <div id="activeList" class="active-list">
-        <div class="active-empty"><span class="radar-dot"></span><span>No active model requests — listening on localhost</span></div>
+         <div class="active-empty"><span class="radar-dot"></span><span data-i18n="noActive">No active model requests — listening on localhost</span></div>
       </div>
     </div>
   </section>
@@ -1289,32 +1382,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <!-- Row 2: 6 KPI Cards -->
   <section class="kpi-grid" aria-label="Key metrics">
     <div class="kpi" style="--kpi-accent: var(--green)">
-      <div class="kpi-label">Success Rate</div>
+      <div class="kpi-label" data-i18n="successRate">Success Rate</div>
       <div id="kSuccess" class="kpi-value num">—</div>
       <div id="kSuccessSub" class="kpi-sub"></div>
     </div>
     <div class="kpi" style="--kpi-accent: var(--amber)">
-      <div class="kpi-label">Overload Rate</div>
+      <div class="kpi-label" data-i18n="overloadRate">Overload Rate</div>
       <div id="kOverload" class="kpi-value num">—</div>
       <div id="kOverloadSub" class="kpi-sub"></div>
     </div>
     <div class="kpi" style="--kpi-accent: var(--sky)">
-      <div class="kpi-label">First Output (p50)</div>
+      <div class="kpi-label" data-i18n="firstOutput">First Output (p50)</div>
       <div id="kTtfo" class="kpi-value num">—</div>
       <div id="kTtfoSub" class="kpi-sub"></div>
     </div>
     <div class="kpi" style="--kpi-accent: var(--green)">
-      <div class="kpi-label">Saved by Relay</div>
+      <div class="kpi-label" data-i18n="recovered">Recovered by Relay</div>
       <div id="kSaved" class="kpi-value num">—</div>
       <div id="kSavedSub" class="kpi-sub"></div>
     </div>
     <div class="kpi" style="--kpi-accent: var(--rose)">
-      <div class="kpi-label">429s &amp; Timeouts</div>
+      <div class="kpi-label" data-i18n="limits">429s &amp; Timeouts</div>
       <div id="kLimits" class="kpi-value num">—</div>
       <div id="kLimitsSub" class="kpi-sub"></div>
     </div>
     <div class="kpi" style="--kpi-accent: var(--violet)">
-      <div class="kpi-label">Models Cache &amp; Body</div>
+      <div class="kpi-label" data-i18n="modelsBody">Models Endpoint &amp; Body</div>
       <div id="kModels" class="kpi-value num">—</div>
       <div id="kModelsSub" class="kpi-sub"></div>
     </div>
@@ -1326,39 +1419,43 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="card-head">
         <div class="card-title">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
-          Throughput &amp; Overload Timeline
+           <span data-i18n="timeline">Throughput &amp; Overload Timeline</span>
         </div>
         <div class="chart-legend">
-          <span class="leg-item"><span class="leg-swatch" style="background:var(--green)"></span>Output</span>
-          <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span>Overload</span>
-          <span class="leg-item"><span class="leg-swatch" style="background:var(--rose)"></span>429 / Timeout</span>
-          <span class="leg-item"><span class="leg-line" style="background:var(--sky)"></span>Overload %</span>
+           <span class="leg-item"><span class="leg-swatch" style="background:var(--green)"></span><span data-i18n="output">Output</span></span>
+           <span class="leg-item"><span class="leg-swatch" style="background:var(--amber)"></span><span data-i18n="overload">Overload</span></span>
+           <span class="leg-item"><span class="leg-swatch" style="background:var(--rose)"></span><span data-i18n="limits">429s &amp; Timeouts</span></span>
+           <span class="leg-item"><span class="leg-swatch" style="background:var(--text-dim)"></span><span data-i18n="other">Other</span></span>
+           <span class="leg-item"><span class="leg-line" style="background:var(--sky)"></span><span data-i18n="overloadPct">Overload %</span></span>
         </div>
       </div>
       <div class="chart-shell" id="chartShell">
         <svg id="timelineSvg" role="img" aria-label="Throughput and overload chart"></svg>
         <div id="chartTooltip" class="tooltip"></div>
       </div>
+      <details class="chart-data">
+        <summary data-i18n="showTable">Show data table</summary>
+        <div id="timelineTable"></div>
+      </details>
     </div>
 
     <div class="card">
       <div class="card-head">
         <div class="card-title">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
-          Latency Profile &amp; Attempts
+           <span data-i18n="latencyAttempts">Latency Profile &amp; Attempts</span>
         </div>
-        <span class="card-meta mono">p50 / p90</span>
       </div>
       <div class="sub-section">
-        <div class="sub-title">Latency Breakdown</div>
+        <div class="sub-title"><span data-i18n="latencyBreakdown">Latency Breakdown</span><span class="scale" id="latencyScale"></span></div>
         <div id="waterfall" class="wf-list"></div>
       </div>
       <div class="sub-section">
-        <div class="sub-title">Attempts per Call</div>
+        <div class="sub-title"><span data-i18n="attemptsPerCall">Attempts per Call</span><span class="scale" data-i18n="attemptScale"></span></div>
         <div id="attemptFunnel" class="funnel-grid"></div>
       </div>
       <div class="sub-section">
-        <div class="sub-title">First Activity Type</div>
+        <div class="sub-title" data-i18n="activityType">First Activity Type</div>
         <div id="activityPills" class="pill-row"></div>
       </div>
     </div>
@@ -1368,37 +1465,37 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   <section class="card">
     <div class="tabs-bar">
       <div class="tab-btns" role="tablist">
-        <button role="tab" data-tab="requests" class="active">Model Requests <span id="tabReqCount" class="mono dim">0</span></button>
-        <button role="tab" data-tab="attempts">Attempts <span id="tabAttCount" class="mono dim">0</span></button>
-        <button role="tab" data-tab="logs">Live Log <span id="tabLogCount" class="mono dim">0</span></button>
+         <button role="tab" data-tab="requests" class="active"><span data-i18n="modelRequests">Model Requests</span> <span id="tabReqCount" class="mono dim">0</span></button>
+         <button role="tab" data-tab="attempts"><span data-i18n="attempts">Attempts</span> <span id="tabAttCount" class="mono dim">0</span></button>
+         <button role="tab" data-tab="logs"><span data-i18n="liveLog">Live Log</span> <span id="tabLogCount" class="mono dim">0</span></button>
       </div>
       <div class="filter-bar">
         <div id="reqFilters" class="seg">
-          <button data-flt="all" class="active">All</button>
-          <button data-flt="retried">Retried</button>
-          <button data-flt="errors">Errors / 429</button>
-          <button data-flt="models">GET /models</button>
+           <button data-flt="all" class="active" data-i18n="all">All</button>
+           <button data-flt="retried" data-i18n="retried">Retried</button>
+           <button data-flt="errors" data-i18n="errors429">Errors / 429</button>
+           <button data-flt="models" data-i18n="modelsGet">GET /models</button>
         </div>
         <label id="autoScrollWrap" class="hidden" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-sec);cursor:pointer;">
           <input id="autoScroll" type="checkbox" checked> Auto-scroll
         </label>
-        <input id="searchBox" class="search-input" type="search" placeholder="Filter ID, model, error... (/)">
+         <input id="searchBox" class="search-input" type="search" placeholder="Filter ID, model, error... (/)" data-i18n-placeholder="searchPlaceholder">
       </div>
     </div>
 
     <div id="panelRequests" class="table-wrap">
       <table>
         <colgroup>
-          <col style="width:78px">
-          <col style="width:82px">
-          <col style="width:136px">
-          <col style="width:128px">
-          <col style="width:118px">
-          <col style="width:94px">
-          <col style="width:74px">
-          <col style="width:88px">
-          <col style="width:78px">
-          <col style="width:80px">
+          <col style="width:7%">
+          <col style="width:7%">
+          <col style="width:12%">
+          <col style="width:11%">
+          <col style="width:10%">
+          <col style="width:8%">
+          <col style="width:7%">
+          <col style="width:10.5%">
+          <col style="width:7%">
+          <col style="width:7%">
           <col style="width:auto">
         </colgroup>
         <thead>
@@ -1423,17 +1520,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <div id="panelAttempts" class="table-wrap hidden">
       <table>
         <colgroup>
-          <col style="width:78px">
-          <col style="width:62px">
-          <col style="width:82px">
-          <col style="width:38px">
-          <col style="width:124px">
-          <col style="width:106px">
-          <col style="width:54px">
-          <col style="width:74px">
-          <col style="width:74px">
-          <col style="width:74px">
-          <col style="width:64px">
+          <col style="width:7%">
+          <col style="width:5.5%">
+          <col style="width:8.5%">
+          <col style="width:3.5%">
+          <col style="width:11%">
+          <col style="width:9%">
+          <col style="width:5%">
+          <col style="width:8.5%">
+          <col style="width:7.5%">
+          <col style="width:10.5%">
+          <col style="width:8.5%">
           <col style="width:auto">
         </colgroup>
         <thead>
@@ -1447,7 +1544,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <th class="right">HTTP</th>
             <th class="right">Headers</th>
             <th class="right">Decision</th>
-            <th class="right">Elapsed</th>
+            <th class="right" data-i18n="elapsed">Elapsed</th>
             <th class="right">Pending</th>
             <th>Reason</th>
           </tr>
@@ -1467,8 +1564,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <aside id="settingsDrawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
   <div class="drawer-head">
     <div>
-      <h2 id="settingsTitle">Relay Settings</h2>
-      <div class="dim" style="font-size:11px;">Saved to <span class="mono">relay.config.json</span> · Applies live or with restart</div>
+       <h2 id="settingsTitle" data-i18n="relaySettings">Relay Settings</h2>
+       <div class="dim" style="font-size:11px;"><span data-i18n="savedTo">Saved to</span> <span class="mono">relay.config.json</span> · <span data-i18n="appliesLive">Applies live or with restart</span></div>
     </div>
     <button id="closeSettingsBtn" aria-label="Close settings">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
@@ -1476,7 +1573,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </div>
   <div class="drawer-body">
     <div class="form-sec">
-      <div class="form-sec-title">Traffic &amp; Concurrency</div>
+       <div class="form-sec-title" data-i18n="trafficConcurrency">Traffic &amp; Concurrency</div>
       <div class="field-grid">
         <div class="field">
           <label>Parallel Attempts <span>1..4</span></label>
@@ -1492,6 +1589,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <input id="cfgHedgeDelay" type="number" min="0" max="60000" step="100">
         </div>
         <div class="field">
+          <label for="cfgHedgeRpm">Spare Copy RPM (0 = off) <span>0..10000</span></label>
+          <input id="cfgHedgeRpm" type="number" min="0" max="10000">
+        </div>
+        <div class="field">
+          <label for="cfgHedgeAfter">Spare Copy After Refusals <span>0..100</span></label>
+          <input id="cfgHedgeAfter" type="number" min="0" max="100">
+        </div>
+        <div class="field">
           <label for="cfgMaxRpm">Max RPM (0 = off) <span>0..10000</span></label>
           <input id="cfgMaxRpm" type="number" min="0" max="10000">
         </div>
@@ -1503,10 +1608,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <div class="form-sec">
-      <div class="form-sec-title">Routing &amp; Proxy</div>
+       <div class="form-sec-title" data-i18n="routingProxy">Routing &amp; Proxy</div>
       <div class="field full">
         <label for="cfgProxy">Upstream Proxy URL <span id="cfgProxyHint">empty = direct</span></label>
-        <input id="cfgProxy" type="text" placeholder="http://127.0.0.1:8080 (leave empty for direct)" autocomplete="off">
+        <input id="cfgProxy" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off">
         <div class="quick-row">
           <button type="button" id="qProxyDirect">Direct (no proxy)</button>
           <button type="button" id="qProxyLocal">http://127.0.0.1:8080</button>
@@ -1515,7 +1620,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <div class="form-sec">
-      <div class="form-sec-title">Timeouts &amp; Retry Budget</div>
+       <div class="form-sec-title" data-i18n="timeoutsBudget">Timeouts &amp; Retry Budget</div>
       <div class="field-grid">
         <div class="field">
           <label for="cfgHeadersTimeout">Headers Timeout (s) <span>0..86400</span></label>
@@ -1545,7 +1650,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <div class="form-sec">
-      <div class="form-sec-title">Experiments &amp; Behavior</div>
+       <div class="form-sec-title" data-i18n="experiments">Experiments &amp; Behavior</div>
       <div class="toggle-row">
         <div class="toggle-info"><strong>Gzip Compress POST</strong><span>Compress /responses bodies ≥ 64 KB</span></div>
         <label class="switch"><input id="cfgGzipPost" type="checkbox"><span class="slider"></span></label>
@@ -1570,11 +1675,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </div>
   <div class="drawer-foot">
     <div id="cfgError" class="err-box" role="alert"></div>
-    <div class="foot-actions">
-      <button type="button" id="resetCfgBtn">Reset Defaults</button>
+     <div class="foot-actions">
+       <span id="cfgDirty" class="dirty-note"><span aria-hidden="true">●</span><span data-i18n="unsaved">Unsaved changes</span></span>
+       <button type="button" id="resetCfgBtn" data-i18n="resetDefaults">Reset Defaults</button>
       <div class="foot-right">
-        <button type="button" id="applyLiveBtn" class="btn-primary">Apply Live</button>
-        <button type="button" id="saveRestartBtn" class="btn-warn">Save &amp; Restart</button>
+         <button type="button" id="applyLiveBtn" class="btn-primary" data-i18n="applyLive">Apply Live</button>
+         <button type="button" id="saveRestartBtn" class="btn-warn" data-i18n="saveRestart">Save &amp; Restart</button>
       </div>
     </div>
   </div>
@@ -1582,12 +1688,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
 <!-- Restart Confirmation Modal -->
 <div id="restartModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="restartTitle">
-  <h3 id="restartTitle">Restart Relay Process?</h3>
+  <h3 id="restartTitle" data-i18n="restartQuestion">Restart Relay Process?</h3>
   <p id="restartDesc">Current PID will exit so the supervisor (<span class="mono">relay-hidden.vbs</span>) respawns a clean instance in ~3 seconds.</p>
   <div id="restartWarn" class="modal-warn hidden"></div>
   <div class="modal-foot">
-    <button type="button" id="cancelRestartBtn">Cancel</button>
-    <button type="button" id="confirmRestartBtn" class="btn-danger">Restart Now</button>
+    <button type="button" id="cancelRestartBtn" data-i18n="cancel">Cancel</button>
+    <button type="button" id="confirmRestartBtn" class="btn-danger" data-i18n="restartNow">Restart Now</button>
   </div>
 </div>
 
@@ -1638,8 +1744,81 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     modalOpen: false,
     proxyDirty: false,
     selectedParallel: 1,
+    language: localStorage.getItem('relay_ui_language') || (navigator.language && navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en'),
+    settingsDirty: false,
     keys: {},
   };
+
+  const I18N = {
+    en: {
+      autoScale:'auto', unlimited:'unlimited', other:'Other',
+      queueHint:'Attempts awaiting dispatch. The shared scale follows the last 60 seconds of observed load and expands automatically.',
+      inflightHint:'Open requests, including those waiting in the queue. The shared scale follows the last 60 seconds of observed load and expands automatically.',
+      attemptScale:'Share of calls · OK/total · TTFO p50',
+      latencyBreakdown:'Latency breakdown', attemptsPerCall:'Attempts per call', activityType:'First activity type',
+      time:'Time', timeout:'Timeout', elapsed:'Elapsed', updated:'Updated', waiting:'Waiting for stream…',
+      LIVE:'LIVE', PAUSED:'PAUSED', RESTARTING:'RESTARTING', CONNECTING:'CONNECTING', RECONNECTING:'RECONNECTING',
+      restartQuestion:'Restart Relay Process?', cancel:'Cancel', restartNow:'Restart Now',
+      proxyDirect:'empty = direct', proxyMasked:'credentials masked (edit to replace)',
+      port:'Port', route:'Route', parallel:'Parallel', timeouts:'Timeouts', uptime:'Uptime',
+      on:'on', off:'off', suppressed:'suppressed', forwarded:'fwd', perCall:'/call', hit:'hit',
+      noRequests:'No matching requests in this window.', noAttemptsInWindow:'No matching attempts in this window.',
+      noActivity:'No activity data yet.', hideTable:'Hide data table', cap:'cap',
+      brand:'Codex Retry Relay', timeWindow:'Time window', settingsTitle:'Configure relay parameters (S)', restartTitle:'Restart relay process', pauseTitle:'Pause / Resume live updates (P)', jsonTitle:'Download current telemetry JSON', reportTitle:'Download incident report', settings:'Settings', restart:'Restart', pause:'Pause', resume:'Resume', json:'JSON', report:'Report', light:'Light', dark:'Dark', capacity:'Live Capacity & Queue', activeRequests:'Active In-Flight Requests', noActive:'No active model requests — listening on localhost', queueDepth:'Queue Depth', retryTokens:'Retry Tokens', inflight:'In-Flight Turns', modelsCache:'Models Cache', successRate:'Success Rate', overloadRate:'Overload Rate', firstOutput:'First Output (p50)', recovered:'Recovered by Relay', limits:'429s & Timeouts', modelsBody:'Models Endpoint & Body', timeline:'Throughput & Overload Timeline', output:'Output', overload:'Overload', errors429:'Errors / 429', overloadPct:'Overload %', showTable:'Show data table', latencyAttempts:'Latency Profile & Attempts', modelRequests:'Model Requests', attempts:'Attempts', liveLog:'Live Log', all:'All', retried:'Retried', modelsGet:'GET /models', searchPlaceholder:'Filter ID, model, error... (/)', relaySettings:'Relay Settings', savedTo:'Saved to', appliesLive:'Applies live or with restart', trafficConcurrency:'Traffic & Concurrency', routingProxy:'Routing & Proxy', timeoutsBudget:'Timeouts & Retry Budget', experiments:'Experiments & Behavior', unsaved:'Unsaved changes', resetDefaults:'Reset Defaults', applyLive:'Apply Live', saveRestart:'Save & Restart', healthy:'Relay healthy', recoveredStatus:'Relay recovered requests after retries', degraded:'Upstream service is degraded', failedStatus:'Requests are failing', noData:'Waiting for telemetry', retryAfter:'server retry-after', chosenPause:'chosen pause', attemptsWord:'attempts', request:'Request', attemptTimeline:'Attempt timeline', telemetry:'Request telemetry', copyJson:'Copy JSON', copied:'Copied', upstream:'upstream', selected:'selected', forbidden:'Forbidden', edge:'edge', noAttempts:'No attempt records for this request', error:'error', errorsWord:'errors', savedByRelay:'recovered by relay', serverHint:'Server hint', modelEndpointCache:'Models endpoint cache', cacheDenied:'server forbids caching', cacheAvailable:'cache available', estimated:'estimated', queue:'Queue', headers:'HTTP headers', decision:'Server decision', stream:'Stream output', showDetails:'Show details', hideDetails:'Hide details', direct:'direct', customConfig:'custom config', healthyWindow:'in selected window', reportGenerated:'Incident report downloaded', language:'Switch language'
+    },
+    ru: {
+      autoScale:'авто', unlimited:'без лимита', other:'Прочее',
+      queueHint:'Попытки, ожидающие отправки. Общая шкала подстраивается под нагрузку за последние 60 секунд. Лимита очереди нет.',
+      inflightHint:'Все незавершённые запросы, включая ожидающие в очереди. Общая шкала подстраивается под нагрузку за последние 60 секунд. Лимита одновременных запросов нет.',
+      attemptScale:'Доля вызовов · успехи/всего · TTFO p50',
+      latencyBreakdown:'Задержки по этапам', attemptsPerCall:'Попытки на вызов', activityType:'Первое событие',
+      time:'Время', timeout:'Тайм-аут', elapsed:'Длительность', updated:'Обновлено', waiting:'Ожидание данных…',
+      LIVE:'ОНЛАЙН', PAUSED:'ПАУЗА', RESTARTING:'ПЕРЕЗАПУСК', CONNECTING:'ПОДКЛЮЧЕНИЕ', RECONNECTING:'ПЕРЕПОДКЛЮЧЕНИЕ',
+      restartQuestion:'Перезапустить Relay?', cancel:'Отмена', restartNow:'Перезапустить',
+      proxyDirect:'пусто = напрямую', proxyMasked:'данные скрыты (измените для замены)',
+      port:'Порт', route:'Маршрут', parallel:'Параллельно', timeouts:'Тайм-ауты', uptime:'В работе',
+      on:'вкл.', off:'выкл.', suppressed:'скрыт', forwarded:'передан', perCall:' на вызов', hit:'из кэша',
+      noRequests:'Нет подходящих запросов за выбранный период.', noAttemptsInWindow:'Нет подходящих попыток за выбранный период.',
+      noActivity:'Данных о событиях пока нет.', hideTable:'Скрыть таблицу данных', cap:'лимит',
+      brand:'Codex Retry Relay', timeWindow:'Период', settingsTitle:'Настроить параметры Relay (S)', restartTitle:'Перезапустить Relay', pauseTitle:'Пауза и продолжение обновлений (P)', jsonTitle:'Скачать текущую телеметрию JSON', reportTitle:'Скачать отчёт об инциденте', settings:'Настройки', restart:'Перезапуск', pause:'Пауза', resume:'Продолжить', json:'JSON', report:'Отчёт', light:'Светлая', dark:'Тёмная', capacity:'Текущая нагрузка и очередь', activeRequests:'Активные запросы', noActive:'Активных запросов нет — Relay слушает localhost', queueDepth:'Очередь', retryTokens:'Токены повторов', inflight:'Активные вызовы', modelsCache:'Кэш моделей', successRate:'Успешные вызовы', overloadRate:'Перегрузка upstream', firstOutput:'Первый вывод (p50)', recovered:'Восстановлено Relay', limits:'429 и тайм-ауты', modelsBody:'Метод /models и тело', timeline:'Поток запросов и перегрузка', output:'Вывод', overload:'Перегрузка', errors429:'Ошибки / 429', overloadPct:'Перегрузка %', showTable:'Показать таблицу данных', latencyAttempts:'Задержки и попытки', modelRequests:'Вызовы моделей', attempts:'Попытки', liveLog:'Живой журнал', all:'Все', retried:'С повторами', modelsGet:'GET /models', searchPlaceholder:'Фильтр ID, модели, ошибки... (/)', relaySettings:'Настройки Relay', savedTo:'Сохранено в', appliesLive:'Применяется сразу или после перезапуска', trafficConcurrency:'Трафик и параллельность', routingProxy:'Маршрутизация и прокси', timeoutsBudget:'Тайм-ауты и бюджет повторов', experiments:'Эксперименты и поведение', unsaved:'Есть несохранённые изменения', resetDefaults:'Сбросить настройки', applyLive:'Применить сразу', saveRestart:'Сохранить и перезапустить', healthy:'Relay работает стабильно', recoveredStatus:'Relay восстановил запросы после повторных попыток', degraded:'Upstream работает нестабильно', failedStatus:'Есть завершившиеся ошибкой вызовы', noData:'Ожидание телеметрии', retryAfter:'рекомендация сервера', chosenPause:'выбранная пауза', attemptsWord:'попыток', request:'Запрос', attemptTimeline:'Хронология попыток', telemetry:'Телеметрия запроса', copyJson:'Копировать JSON', copied:'Скопировано', upstream:'upstream', selected:'выбрано', forbidden:'Доступ запрещён', edge:'узел', noAttempts:'Для этого запроса нет записей попыток', error:'ошибка', errorsWord:'ошибок', savedByRelay:'восстановлено Relay', serverHint:'Подсказка сервера', modelEndpointCache:'Кэш метода /models', cacheDenied:'сервер запретил кэширование', cacheAvailable:'кэш доступен', estimated:'оценка', queue:'Очередь', headers:'HTTP-заголовки', decision:'Решение сервера', stream:'Вывод потока', showDetails:'Показать детали', hideDetails:'Скрыть детали', direct:'напрямую', customConfig:'свои настройки', healthyWindow:'в выбранном периоде', reportGenerated:'Отчёт об инциденте скачан', language:'Сменить язык'
+    }
+  };
+  const t = (key) => (I18N[state.language] && I18N[state.language][key]) || I18N.en[key] || key;
+  function applyLanguage(lang) {
+    state.language = lang === 'ru' ? 'ru' : 'en';
+    localStorage.setItem('relay_ui_language', state.language);
+    document.documentElement.lang = state.language;
+    document.querySelectorAll('[data-i18n]').forEach((el) => { const key = el.dataset.i18n; if (I18N[state.language][key]) el.textContent = I18N[state.language][key]; });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => { const key = el.dataset.i18nTitle; if (I18N[state.language][key]) el.title = I18N[state.language][key]; });
+    document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => { const key = el.dataset.i18nPlaceholder; if (I18N[state.language][key]) el.placeholder = I18N[state.language][key]; });
+    document.querySelector('[data-i18n-aria]')?.setAttribute('aria-label', t(document.querySelector('[data-i18n-aria]').dataset.i18nAria));
+    const staticLabels = {
+      'Parallel Attempts':['Параллельные попытки','Parallel Attempts'], 'Hedge Delay (ms)':['Задержка резервной копии (мс)','Hedge Delay (ms)'], 'Spare Copy RPM (0 = off)':['RPM резервной копии (0 = выкл.)','Spare Copy RPM (0 = off)'], 'Spare Copy After Refusals':['Резервная копия после отказов','Spare Copy After Refusals'], 'Max RPM (0 = off)':['Макс. RPM (0 = выкл.)','Max RPM (0 = off)'], 'Retry Burst':['Запас повторов','Retry Burst'], 'Upstream Proxy URL':['URL прокси upstream','Upstream Proxy URL'], 'empty = direct':['пусто = напрямую','empty = direct'], 'Direct (no proxy)':['Напрямую (без прокси)','Direct (no proxy)'], 'Headers Timeout (s)':['Тайм-аут заголовков (с)','Headers Timeout (s)'], 'Attempt Timeout (s)':['Тайм-аут попытки (с)','Attempt Timeout (s)'], 'Total Hold (s)':['Общий бюджет ожидания (с)','Total Hold (s)'], 'Max Attempts':['Максимум попыток','Max Attempts'], 'Stream Idle (s)':['Простой потока (с)','Stream Idle (s)'], 'Models Cache TTL (s)':['TTL кэша моделей (с)','Models Cache TTL (s)'], 'Gzip Compress POST':['Сжатие POST gzip','Gzip Compress POST'], 'Compress /responses bodies ≥ 64 KB':['Сжимать тела /responses от 64 КБ','Compress /responses bodies ≥ 64 KB'], 'Suppress x-models-etag':['Скрывать x-models-etag','Suppress x-models-etag'], 'Reduce automatic /models refresh polls':['Уменьшить автообновление /models','Reduce automatic /models refresh polls'], 'Respect Retry-After':['Учитывать Retry-After','Respect Retry-After'], 'Honor upstream overload wait hints':['Учитывать подсказки ожидания upstream','Honor upstream overload wait hints'], 'Model Rotation':['Ротация моделей','Model Rotation'], 'Fallback to alternate models after failures':['Переходить на другие модели после отказов','Fallback to alternate models after failures'], 'Rotate Every N Failures':['Ротация после N отказов','Rotate Every N Failures'], 'Time':['Время','Time'], 'ID':['ID','ID'], 'Endpoint':['Метод','Endpoint'], 'Model':['Модель','Model'], 'Status':['Статус','Status'], 'Attempts':['Попытки','Attempts'], 'Queue':['Очередь','Queue'], 'First Out':['Первый вывод','First Out'], 'Total':['Всего','Total'], 'Payload':['Тело','Payload'], 'Details':['Детали','Details'], 'Seq':['№','Seq'], 'Req ID':['ID запроса','Req ID'], 'Result':['Результат','Result'], 'HTTP':['HTTP','HTTP'], 'Headers':['Заголовки','Headers'], 'Decision':['Решение','Decision'], 'Elapsed':['Время','Elapsed'], 'Pending':['Ожидание','Pending'], 'Reason':['Причина','Reason'], 'Auto-scroll':['Автопрокрутка','Auto-scroll']
+    };
+    const target = state.language === 'ru' ? 0 : 1;
+    const source = state.language === 'ru' ? 1 : 0;
+    // Only translate static labels. Leave telemetry, logs and dynamic text intact.
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    while (walker.nextNode()) nodes.push(walker.currentNode);
+    for (const node of nodes) {
+      if (!node.parentElement?.matches('.field label, .toggle-info > *, #qProxyDirect, #autoScrollWrap, .table-wrap th:not([data-i18n])')) continue;
+      const raw = node.nodeValue || '';
+      const trimmed = raw.trim();
+      for (const pair of Object.values(staticLabels)) {
+        if (trimmed === pair[source]) { node.nodeValue = raw.replace(trimmed, pair[target]); break; }
+      }
+    }
+    $('langBtn').textContent = state.language === 'ru' ? 'EN' : 'RU';
+    $('langBtn').title = t('language');
+    $('langBtn').setAttribute('aria-label', t('language'));
+    $('pauseText').textContent = t(state.paused ? 'resume' : 'pause');
+    $('liveLabel').textContent = t($('liveLabel').dataset.status || 'CONNECTING');
+    if (!state.snap) $('updatedAt').textContent = t('waiting');
+    const theme = document.documentElement.getAttribute('data-theme') || 'dark';
+    $('themeText').textContent = theme === 'dark' ? t('light') : t('dark');
+    if (state.snap) { state.keys = {}; renderAll(); }
+  }
 
   let toastTimer = null;
   function showToast(msg, kind = 'ok', ms = 3200) {
@@ -1653,18 +1832,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   // Theme
   const savedTheme = localStorage.getItem('relay_ui_theme') || 'dark';
   applyTheme(savedTheme);
-  function applyTheme(t) {
-    document.documentElement.setAttribute('data-theme', t);
-    $('themeText').textContent = t === 'dark' ? 'Light' : 'Dark';
-    localStorage.setItem('relay_ui_theme', t);
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    $('themeText').textContent = theme === 'dark' ? t('light') : t('dark');
+    localStorage.setItem('relay_ui_theme', theme);
   }
   $('themeBtn').addEventListener('click', () => {
     applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
   });
+  $('langBtn').addEventListener('click', () => applyLanguage(state.language === 'ru' ? 'en' : 'ru'));
+  applyLanguage(state.language);
 
   function setConnStatus(mode, label) {
     $('livePill').className = 'live-pill ' + mode;
-    $('liveLabel').textContent = label;
+    $('liveLabel').dataset.status = label;
+    $('liveLabel').textContent = t(label);
   }
 
   // SSE Connection
@@ -1693,7 +1875,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           if (snap.recentLogs[snap.recentLogs.length - 1].ts > lastTs) state.logs = snap.recentLogs;
         }
         setConnStatus('live', 'LIVE');
-        $('updatedAt').textContent = 'Updated ' + fmtTime(snap.now);
         renderAll();
       } catch {}
     });
@@ -1738,7 +1919,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   function togglePause() {
     state.paused = !state.paused;
     $('pauseBtn').setAttribute('aria-pressed', String(state.paused));
-    $('pauseText').textContent = state.paused ? 'Resume' : 'Pause';
+    $('pauseText').textContent = t(state.paused ? 'resume' : 'pause');
     $('pauseIcon').innerHTML = state.paused
       ? '<polygon points="5 3 19 12 5 21 5 3"></polygon>'
       : '<rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect>';
@@ -1760,25 +1941,83 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   });
 
+  $('reportBtn').addEventListener('click', () => {
+    if (!state.snap) return;
+    const s = state.snap;
+    const k = s.kpi || {};
+    const lines = [
+      '# Codex Retry Relay incident report',
+      '',
+      '- Generated: ' + new Date(s.now).toISOString(),
+      '- Window: ' + s.window,
+      '- Relay PID: ' + (s.config?.pid ?? '—'),
+      '- Endpoint: ' + (s.config?.up ?? '—'),
+      '- Route: ' + (s.config?.proxy || t('direct')),
+      '- Model calls: ' + (k.modelCalls ?? 0),
+      '- Completed: ' + (k.completed ?? 0),
+      '- Failed: ' + (k.failed ?? 0),
+      '- Client gone: ' + (k.clientGone ?? 0),
+      '- First try rate: ' + (k.firstTryRate == null ? '—' : k.firstTryRate + '%'),
+      '- Overload attempts: ' + (k.overloadCount ?? 0) + '/' + (k.knownAttempts ?? 0),
+      '- Attempts per call: ' + (k.attemptsPerCall ?? '—'),
+      '- First output p50: ' + fmtMs(k.ttfo?.p50),
+      '- First output p90: ' + fmtMs(k.ttfo?.p90),
+      '- 429 count: ' + (k.route429Count ?? 0),
+      '- Timeouts: ' + (k.timeoutsTotal ?? 0),
+      '- Saved by relay: ' + (k.saved ?? 0),
+      '',
+      '## Recent errors',
+      '~~~json',
+      JSON.stringify(k.errors || {}, null, 2),
+      '~~~',
+      '',
+      '## Recent request metadata',
+      '~~~json',
+      JSON.stringify((s.recentRequests || []).slice(0, 20).map((r) => { const x = { ...r }; delete x._ts; return x; }), null, 2),
+      '~~~',
+      '',
+      'This report contains metadata only. Request bodies, authorization headers, cookies and response text are excluded.'
+    ];
+    const blob = new Blob([lines.join('\\n')], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'relay-incident-' + state.window + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.md';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    showToast(t('reportGenerated'), 'ok');
+  });
+
   // Settings Drawer
-  function setParallelUi(n) {
+  function setParallelUi(n, mark = true) {
     state.selectedParallel = n;
     document.querySelectorAll('[data-par]').forEach((b) => b.classList.toggle('active', Number(b.dataset.par) === n));
-    $('cfgHedgeDelay').disabled = n <= 1;
+    $('cfgHedgeRpm').disabled = $('cfgHedgeAfter').disabled = n > 1;
+    if (mark) markSettingsDirty();
   }
   document.querySelectorAll('[data-par]').forEach((b) => {
     b.addEventListener('click', () => setParallelUi(Number(b.dataset.par)));
   });
 
+  function markSettingsDirty() {
+    state.settingsDirty = true;
+    $('cfgDirty').classList.add('show');
+  }
+  function clearSettingsDirty() {
+    state.settingsDirty = false;
+    $('cfgDirty').classList.remove('show');
+  }
+
   function populateSettingsForm(cfg) {
     if (!cfg) return;
-    setParallelUi(cfg.parallel || 1);
+    setParallelUi(cfg.parallel || 1, false);
     $('cfgHedgeDelay').value = cfg.hedgeDelay ?? 0;
+    $('cfgHedgeRpm').value = cfg.hedgeRpm ?? 0;
+    $('cfgHedgeAfter').value = cfg.hedgeAfter ?? 1;
     $('cfgMaxRpm').value = cfg.maxRpm ?? 19;
     $('cfgRetryBurst').value = cfg.retryBurst ?? 30;
     $('cfgHeadersTimeout').value = cfg.headersTimeout ?? 15;
     $('cfgAttemptTimeout').value = cfg.attemptTimeout ?? 30;
-    $('cfgHold').value = cfg.hold ?? 180;
+    $('cfgHold').value = cfg.hold ?? 240;
     $('cfgMax').value = cfg.max ?? 15;
     $('cfgIdle').value = cfg.idle ?? 300;
     $('cfgModelsTtl').value = cfg.modelsTtl ?? 180;
@@ -1789,20 +2028,25 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('cfgRotateEvery').value = cfg.rotateEvery ?? 3;
     $('cfgRotateEvery').disabled = !cfg.rotate;
     $('cfgProxy').value = cfg.proxy || '';
-    $('cfgProxyHint').textContent = cfg.hasProxyAuth ? 'credentials masked (edit to replace)' : 'empty = direct';
+    $('cfgProxyHint').textContent = t(cfg.hasProxyAuth ? 'proxyMasked' : 'proxyDirect');
     state.proxyDirty = false;
+    clearSettingsDirty();
     $('cfgError').classList.remove('show');
   }
 
-  $('cfgProxy').addEventListener('input', () => { state.proxyDirty = true; });
-  $('cfgRotate').addEventListener('change', (e) => { $('cfgRotateEvery').disabled = !e.target.checked; });
-  $('qProxyDirect').addEventListener('click', () => { $('cfgProxy').value = ''; state.proxyDirty = true; });
-  $('qProxyLocal').addEventListener('click', () => { $('cfgProxy').value = 'http://127.0.0.1:8080'; state.proxyDirty = true; });
+  $('cfgProxy').addEventListener('input', () => { state.proxyDirty = true; markSettingsDirty(); });
+  $('cfgRotate').addEventListener('change', (e) => { $('cfgRotateEvery').disabled = !e.target.checked; markSettingsDirty(); });
+  document.querySelectorAll('#settingsDrawer input').forEach((el) => el.addEventListener('input', markSettingsDirty));
+  document.querySelectorAll('#settingsDrawer input[type="checkbox"]').forEach((el) => el.addEventListener('change', markSettingsDirty));
+  $('qProxyDirect').addEventListener('click', () => { $('cfgProxy').value = ''; state.proxyDirty = true; markSettingsDirty(); });
+  $('qProxyLocal').addEventListener('click', () => { $('cfgProxy').value = 'http://127.0.0.1:8080'; state.proxyDirty = true; markSettingsDirty(); });
 
   function readSettingsPayload() {
     return {
       parallel: state.selectedParallel,
       hedgeDelay: Number($('cfgHedgeDelay').value),
+      hedgeRpm: Number($('cfgHedgeRpm').value),
+      hedgeAfter: Number($('cfgHedgeAfter').value),
       maxRpm: Number($('cfgMaxRpm').value),
       retryBurst: Number($('cfgRetryBurst').value),
       headersTimeout: Number($('cfgHeadersTimeout').value),
@@ -1820,35 +2064,50 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     };
   }
 
+  let previousFocus;
+  function showDialog(id, initialFocus) {
+    previousFocus = document.activeElement;
+    document.querySelector('.topbar').inert = true;
+    document.querySelector('main').inert = true;
+    $('scrim').classList.add('open');
+    $(id).classList.add('open');
+    $(initialFocus).focus({ preventScroll: true });
+  }
   function openSettings() {
     closeModals();
     populateSettingsForm(state.snap?.config);
     state.drawerOpen = true;
-    $('scrim').classList.add('open');
-    $('settingsDrawer').classList.add('open');
+    showDialog('settingsDrawer', 'closeSettingsBtn');
   }
   function openRestartModal() {
     closeModals();
     const pid = state.snap?.config?.pid ?? '—';
     const act = state.snap?.active?.length ?? 0;
-    $('restartDesc').innerHTML = 'Current process (<span class="mono">PID ' + esc(pid) + '</span>) will exit so the supervisor respawns a fresh instance in ~3 seconds.';
+    $('restartDesc').textContent = state.language === 'ru'
+      ? 'Текущий процесс (PID ' + pid + ') завершится. Если Relay запущен через супервизор, он запустится снова примерно через 3 секунды.'
+      : 'The current process (PID ' + pid + ') will exit. If a supervisor is running, it will restart Relay in about 3 seconds.';
     const warn = $('restartWarn');
     if (act > 0) {
-      warn.textContent = act + (act === 1 ? ' active request is' : ' active requests are') + ' currently in flight and will be interrupted.';
+      warn.textContent = state.language === 'ru'
+        ? 'Перезапуск прервёт активные запросы (' + act + ').'
+        : act + (act === 1 ? ' active request is' : ' active requests are') + ' currently in flight and will be interrupted.';
       warn.classList.remove('hidden');
     } else {
       warn.classList.add('hidden');
     }
     state.modalOpen = true;
-    $('scrim').classList.add('open');
-    $('restartModal').classList.add('open');
+    showDialog('restartModal', 'cancelRestartBtn');
   }
   function closeModals() {
+    if (!state.drawerOpen && !state.modalOpen) return;
     state.drawerOpen = false;
     state.modalOpen = false;
     $('scrim').classList.remove('open');
     $('settingsDrawer').classList.remove('open');
     $('restartModal').classList.remove('open');
+    document.querySelector('.topbar').inert = false;
+    document.querySelector('main').inert = false;
+    previousFocus?.focus({ preventScroll: true });
   }
 
   $('settingsBtn').addEventListener('click', openSettings);
@@ -1877,10 +2136,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       return;
     }
     if (andRestart) {
+      clearSettingsDirty();
       closeModals();
       await triggerRestart();
     } else {
       closeModals();
+      clearSettingsDirty();
       showToast('Settings applied live & saved to relay.config.json', 'ok');
     }
   }
@@ -1955,7 +2216,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (state.drawerOpen || state.modalOpen) { closeModals(); return; }
       if (document.activeElement?.tagName === 'INPUT') { document.activeElement.blur(); return; }
     }
-    if (state.drawerOpen || state.modalOpen) return;
+    if (state.drawerOpen || state.modalOpen || e.ctrlKey || e.altKey || e.metaKey) return;
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
     if (e.key === 'p' || e.key === 'P') togglePause();
     else if (e.key === 't' || e.key === 'T') $('themeBtn').click();
@@ -1995,6 +2256,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   function renderAll() {
     const s = state.snap;
     if (!s) return;
+    $('updatedAt').textContent = t('updated') + ' ' + fmtTime(s.now);
     renderConfig(s);
     renderAlerts(s);
     renderOps(s);
@@ -2012,18 +2274,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     state.keys.cfg = key;
     const chips = [
       ['PID', c.pid],
-      ['Port', '127.0.0.1:' + c.port],
-      ['Route', c.proxy ? c.proxy : 'direct'],
-      ['Parallel', c.parallel],
-      ['Max RPM', c.maxRpm || 'off'],
-      ['Timeouts', c.headersTimeout + 's / ' + c.attemptTimeout + 's / ' + c.hold + 's'],
-      ['Gzip', c.gzipPost ? 'on' : 'off'],
-      ['ETag', c.suppressModelsEtag ? 'suppressed' : 'fwd'],
-      ['Models TTL', c.modelsTtl ? c.modelsTtl + 's' : 'off'],
-      ['Uptime', upStr],
+      [t('port'), '127.0.0.1:' + c.port],
+      [t('route'), c.proxy || t('direct')],
+      [t('parallel'), c.parallel],
+      ['Max RPM', c.maxRpm || t('off')],
+      [t('timeouts'), c.headersTimeout + 's / ' + c.attemptTimeout + 's / ' + c.hold + 's'],
+      ['Gzip', t(c.gzipPost ? 'on' : 'off')],
+      ['ETag', t(c.suppressModelsEtag ? 'suppressed' : 'forwarded')],
+      ['Models TTL', c.modelsTtl ? c.modelsTtl + 's' : t('off')],
+      [t('uptime'), upStr],
     ];
     let html = chips.map(([k, v]) => '<span class="cfg-chip">' + esc(k) + ' <strong>' + esc(v) + '</strong></span>').join('');
-    if (c.hasSavedConfig) html += '<span class="cfg-chip saved">custom config</span>';
+    if (c.hasSavedConfig) html += '<span class="cfg-chip saved">' + esc(t('customConfig')) + '</span>';
     $('configStrip').innerHTML = html;
   }
 
@@ -2032,41 +2294,62 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const banner = $('alertBanner');
     if (rt.proxyCooldownMs > 0) {
       banner.className = 'alert-banner show';
-      $('alertText').textContent = 'Proxy circuit breaker active (' + (rt.proxyFailureKey || 'proxy_error') + ')';
+      $('alertText').textContent = t('failedStatus') + ' · proxy circuit breaker (' + (rt.proxyFailureKey || 'proxy_error') + ')';
       $('alertRight').textContent = (rt.proxyCooldownMs / 1000).toFixed(1) + 's remaining';
     } else if (rt.routeCooldownMs > 0) {
       banner.className = 'alert-banner show warn';
-      $('alertText').textContent = 'Route rate-limit cooldown active (HTTP 429 route_rate_limit_exceeded)';
+      $('alertText').textContent = t('degraded') + ' · HTTP 429 route_rate_limit_exceeded';
       $('alertRight').textContent = (rt.routeCooldownMs / 1000).toFixed(1) + 's remaining';
+    } else if (!s.kpi || !s.kpi.modelCalls) {
+      banner.className = 'alert-banner show info';
+      $('alertText').textContent = t('noData');
+      $('alertRight').textContent = t('healthyWindow');
+    } else if ((s.kpi.failed || 0) > 0) {
+      banner.className = 'alert-banner show';
+      $('alertText').textContent = t('failedStatus');
+      $('alertRight').textContent = s.kpi.failed + ' ' + t('errorsWord');
+    } else if ((s.kpi.overloadRate || 0) >= 20 || (s.kpi.saved || 0) > 0) {
+      banner.className = 'alert-banner show warn';
+      $('alertText').textContent = t(s.kpi.saved ? 'recoveredStatus' : 'degraded');
+      const retryAfter = (s.recentRequests || []).find((r) => r.retry_after_s > 0)?.retry_after_s;
+      $('alertRight').textContent = (s.kpi.saved
+        ? (state.language === 'ru' ? 'Восстановлено · ' + s.kpi.saved : s.kpi.saved + ' ' + t('savedByRelay'))
+        : t('overload') + ' · ' + s.kpi.overloadRate + '%') + (retryAfter ? ' · ' + t('serverHint') + ' ' + retryAfter + 's' : '');
     } else {
-      banner.className = 'alert-banner';
+      banner.className = 'alert-banner show healthy';
+      $('alertText').textContent = t('healthy');
+      $('alertRight').textContent = s.kpi.modelCalls + ' ' + t('healthyWindow');
     }
   }
 
   function renderOps(s) {
     const rt = s.runtime;
-    const maxRpm = rt.rpmMax || 19;
+    const maxRpm = rt.rpmMax;
     const ratio = maxRpm ? Math.min(1, rt.rpmUsed / maxRpm) : 0;
     const arc = $('rpmArc');
-    arc.style.strokeDashoffset = String(Math.round(170 * (1 - ratio)));
+    $('rpmGauge').classList.toggle('unlimited', !maxRpm);
+    arc.style.visibility = ratio ? 'visible' : 'hidden';
+    arc.style.strokeDashoffset = String(100 * (1 - ratio));
     arc.style.stroke = ratio >= 0.92 ? 'var(--rose)' : ratio >= 0.72 ? 'var(--amber)' : 'var(--green)';
     $('rpmValue').textContent = rt.rpmUsed;
-    $('rpmCap').textContent = '/ ' + (rt.rpmMax || '∞') + ' RPM';
-    $('rtClients').textContent = rt.sseClients + (rt.sseClients === 1 ? ' viewer' : ' viewers');
+    $('rpmCap').textContent = maxRpm ? '/ ' + maxRpm + ' RPM' : 'RPM · ' + t('unlimited');
+    $('rtClients').textContent = state.language === 'ru' ? 'SSE · ' + rt.sseClients : rt.sseClients + (rt.sseClients === 1 ? ' viewer' : ' viewers');
 
-    $('mQueue').textContent = String(rt.queuePending);
-    $('bQueue').style.width = Math.min(100, rt.queuePending * 20) + '%';
+    const actCount = s.active.length;
+    for (const [name, count] of [['Queue', rt.queuePending], ['Inflight', actCount]]) {
+      $('m' + name).textContent = String(count);
+      $('s' + name).textContent = '· ' + t('autoScale') + ' 0–' + rt.loadScale;
+      $('b' + name).style.width = (100 * count / rt.loadScale) + '%';
+    }
 
-    const tokPct = rt.retryBurst ? Math.round((100 * rt.retryTokens) / rt.retryBurst) : 100;
-    $('mTokens').textContent = Math.floor(rt.retryTokens) + ' / ' + rt.retryBurst;
+    const tokens = Math.floor(rt.retryTokens);
+    const tokPct = 100 * tokens / rt.retryBurst;
+    $('mTokens').textContent = tokens + ' / ' + rt.retryBurst;
     $('bTokens').style.width = tokPct + '%';
     $('bTokens').style.background = tokPct < 25 ? 'var(--rose)' : tokPct < 55 ? 'var(--amber)' : 'var(--sky)';
 
-    const actCount = s.active.length;
-    $('mInflight').textContent = String(actCount);
-    $('bInflight').style.width = Math.min(100, actCount * 25) + '%';
-    $('mCache').textContent = rt.modelsCacheEntries + (rt.modelsCacheEntries === 1 ? ' entry' : ' entries');
-    $('activeCount').textContent = actCount + ' active';
+    $('mCache').textContent = state.language === 'ru' ? rt.modelsCacheEntries : rt.modelsCacheEntries + (rt.modelsCacheEntries === 1 ? ' entry' : ' entries');
+    $('activeCount').textContent = state.language === 'ru' ? 'В работе · ' + actCount : actCount + ' active';
 
     // Only rebuild active list DOM when structure/stages change (elapsed ticks via 200ms text update)
     const actKey = s.active.map((a) => [a.id, a.stage, a.attempt, a.refused, a.activity, a.last_reason, a.model, a.req_bytes].join(':')).join('|') || 'EMPTY_' + s.config.port;
@@ -2075,18 +2358,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     const list = $('activeList');
     if (!actCount) {
-      list.innerHTML = '<div class="active-empty"><span class="radar-dot"></span><span>No active requests — listening on 127.0.0.1:' + esc(s.config.port) + '</span></div>';
+       list.innerHTML = '<div class="active-empty"><span class="radar-dot"></span><span>' + esc(t('noActive')) + ' · 127.0.0.1:' + esc(s.config.port) + '</span></div>';
       return;
     }
     const now = s.now;
     const stageMeta = {
-      queued: ['Queued', 'b-violet'],
-      connecting: ['Headers', 'b-sky'],
-      waiting_output: ['Waiting SSE', 'b-sky'],
-      streaming: ['Streaming', 'b-green'],
-      retrying: ['Retrying', 'b-amber'],
-      cooldown: ['Cooldown', 'b-rose'],
-      starting: ['Starting', 'b-muted'],
+      queued: [state.language === 'ru' ? 'В очереди' : 'Queued', 'b-violet'],
+      connecting: [state.language === 'ru' ? 'Заголовки' : 'Headers', 'b-sky'],
+      waiting_output: [state.language === 'ru' ? 'Ожидание SSE' : 'Waiting SSE', 'b-sky'],
+      streaming: [state.language === 'ru' ? 'Поток' : 'Streaming', 'b-green'],
+      retrying: [state.language === 'ru' ? 'Повтор' : 'Retrying', 'b-amber'],
+      cooldown: [state.language === 'ru' ? 'Пауза' : 'Cooldown', 'b-rose'],
+      starting: [state.language === 'ru' ? 'Запуск' : 'Starting', 'b-muted'],
     };
     list.innerHTML = s.active.map((a) => {
       const [lbl, cls] = stageMeta[a.stage] || [a.stage, 'b-muted'];
@@ -2112,37 +2395,37 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('kSuccess').textContent = k.successRate != null ? k.successRate.toFixed(1) + '%' : '—';
     $('kSuccess').style.color = k.successRate == null ? 'var(--text)' : k.successRate >= 98 ? 'var(--green)' : k.successRate >= 90 ? 'var(--amber)' : 'var(--rose)';
     $('kSuccessSub').innerHTML =
-      '<span>1st <strong class="num">' + k.firstTry + '</strong> (' + (k.firstTryRate != null ? k.firstTryRate + '%' : '—') + ')</span>' +
-      '<span>Fail <strong class="num">' + k.failed + '</strong></span>' +
-      '<span>Gone <strong class="num">' + k.clientGone + '</strong></span>';
+      '<span>' + (state.language === 'ru' ? 'с 1-й' : '1st') + ' <strong class="num">' + k.firstTry + '</strong> (' + (k.firstTryRate != null ? k.firstTryRate + '%' : '—') + ')</span>' +
+      '<span>' + (state.language === 'ru' ? 'ошибки' : 'Fail') + ' <strong class="num">' + k.failed + '</strong></span>' +
+      '<span>' + (state.language === 'ru' ? 'отмена' : 'Gone') + ' <strong class="num">' + k.clientGone + '</strong></span>';
 
     $('kOverload').textContent = k.overloadRate != null ? k.overloadRate.toFixed(1) + '%' : '—';
     $('kOverload').style.color = k.overloadRate == null ? 'var(--text)' : k.overloadRate >= 45 ? 'var(--rose)' : k.overloadRate >= 20 ? 'var(--amber)' : 'var(--green)';
     $('kOverloadSub').innerHTML =
-      '<span><strong class="num">' + k.overloadCount + '/' + k.knownAttempts + '</strong> att</span>' +
-      '<span><strong class="num">' + (k.attemptsPerCall ?? '—') + '</strong>/call</span>' +
+      '<span><strong class="num">' + k.overloadCount + '/' + k.knownAttempts + '</strong> ' + (state.language === 'ru' ? 'попыток' : 'att') + '</span>' +
+      '<span><strong class="num">' + (k.attemptsPerCall ?? '—') + '</strong>' + t('perCall') + '</span>' +
       (k.attempt2OverloadPct != null ? '<span>#2 <strong class="num">' + k.attempt2OverloadPct + '%</strong></span>' : '');
 
     $('kTtfo').textContent = fmtMs(k.ttfo.p50);
     $('kTtfoSub').innerHTML =
       '<span>p90 <strong class="num">' + fmtMs(k.ttfo.p90) + '</strong></span>' +
-      '<span>hdr <strong class="num">' + fmtMs(k.headersMs.p50) + '</strong></span>' +
-      '<span>srv <strong class="num">' + fmtMs(k.afterHeadersMs.p50) + '</strong></span>';
+      '<span>' + t('headers') + ' <strong class="num">' + fmtMs(k.headersMs.p50) + '</strong></span>' +
+      '<span>' + t('decision') + ' <strong class="num">' + fmtMs(k.afterHeadersMs.p50) + '</strong></span>';
 
     $('kSaved').textContent = String(k.saved);
     $('kSavedSub').innerHTML =
-      '<span>of <strong class="num">' + k.retried + '</strong> retried</span>' +
-      (k.savedWaitSec > 0 ? '<span>~<strong class="num">' + fmtDur(k.savedWaitSec) + '</strong> saved</span>' : '<span>' + k.modelCalls + ' calls</span>');
+      '<span>' + (state.language === 'ru' ? 'из' : 'of') + ' <strong class="num">' + k.retried + '</strong> ' + (state.language === 'ru' ? 'с повторами' : 'retried') + '</span>' +
+      (k.savedWaitSec > 0 ? '<span>~<strong class="num">' + fmtDur(k.savedWaitSec) + '</strong> ' + (state.language === 'ru' ? 'оценка' : 'saved') + '</span>' : '<span>' + (state.language === 'ru' ? 'всего ' + k.modelCalls : k.modelCalls + ' calls') + '</span>');
 
     $('kLimits').textContent = k.route429Count + ' / ' + k.timeoutsTotal;
     $('kLimits').style.color = (k.route429Count > 5 || k.timeoutsTotal > 3) ? 'var(--rose)' : (k.route429Count > 0 || k.timeoutsTotal > 0) ? 'var(--amber)' : 'var(--green)';
     $('kLimitsSub').innerHTML =
       '<span>q90 <strong class="num">' + fmtMs(k.queueMs.p90) + '</strong></span>' +
-      (k.routeWaitMs ? '<span>wait <strong class="num">' + fmtMs(k.routeWaitMs) + '</strong></span>' : '<span>no route stalls</span>');
+      (k.routeWaitMs ? '<span>' + t('queue') + ' <strong class="num">' + fmtMs(k.routeWaitMs) + '</strong></span>' : '<span>' + (state.language === 'ru' ? 'без остановок' : 'no route stalls') + '</span>');
 
     const mTotal = k.models.total;
     const hitPct = mTotal ? Math.round((100 * k.models.hit) / mTotal) : null;
-    $('kModels').textContent = hitPct != null ? hitPct + '% hit' : fmtBytes(k.reqBytes.p50);
+    $('kModels').textContent = hitPct != null ? hitPct + '% ' + t('hit') : fmtBytes(k.reqBytes.p50);
     const topReason = Object.entries(k.models.reasons || {}).sort((a, b) => b[1] - a[1])[0];
     $('kModelsSub').innerHTML =
       '<span>/models <strong class="num">' + k.models.hit + '/' + mTotal + '</strong></span>' +
@@ -2150,11 +2433,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       (k.gzip ? '<span>gzip <strong class="num">' + k.gzip.ratio + '%</strong></span>' : (topReason ? '<span class="dim">' + esc(topReason[0]) + '</span>' : ''));
   }
 
+  const chartData = document.querySelector('.chart-data');
+  chartData.addEventListener('toggle', () => {
+    const summary = chartData.querySelector('summary');
+    summary.dataset.i18n = chartData.open ? 'hideTable' : 'showTable';
+    summary.textContent = t(summary.dataset.i18n);
+  });
+
   function renderTimeline(s) {
     const svg = $('timelineSvg');
     const shell = $('chartShell');
     const series = s.series || [];
-    const W = Math.max(400, shell.clientWidth || 720);
+    const W = shell.clientWidth || 720;
     const chartKey = W + '|' + s.bucketMs + '|' + s.config.maxRpm + '|' + JSON.stringify(series);
     if (state.keys.chart === chartKey) return;
     state.keys.chart = chartKey;
@@ -2164,21 +2454,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const cw = W - pad.left - pad.right;
     const ch = H - pad.top - pad.bottom;
 
-    const maxBar = Math.max(
-      s.bucketMs === 60_000 && s.config.maxRpm ? s.config.maxRpm + 2 : 5,
-      ...series.map((b) => b.total),
-      4
-    );
+    const rpmLine = s.bucketMs === 60_000 ? s.config.maxRpm : 0;
+    const peak = Math.max(4, rpmLine * 1.08, ...series.map((b) => b.total));
+    const maxBar = 4 * Math.ceil(peak / 4);
 
     const n = series.length || 1;
     const step = cw / n;
-    const barW = Math.max(3, Math.min(18, step * 0.68));
+    const barW = Math.min(18, step * 0.68);
     const yBar = (v) => pad.top + ch - (v / maxBar) * ch;
     const yPct = (p) => pad.top + ch - (p / 100) * ch;
 
     const out = [];
     for (let i = 0; i <= 4; i++) {
-      const v = Math.round((maxBar / 4) * i);
+      const v = (maxBar / 4) * i;
       const y = yBar(v);
       out.push('<line x1="' + pad.left + '" y1="' + y + '" x2="' + (W - pad.right) + '" y2="' + y + '" stroke="var(--border)" stroke-dasharray="' + (i === 0 ? '' : '2,3') + '"/>');
       out.push('<text x="' + (pad.left - 7) + '" y="' + (y + 3.5) + '" text-anchor="end" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">' + v + '</text>');
@@ -2187,14 +2475,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const y = yPct(p);
       out.push('<text x="' + (W - pad.right + 6) + '" y="' + (y + 3.5) + '" text-anchor="start" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">' + p + '%</text>');
     }
-    if (s.bucketMs === 60_000 && s.config.maxRpm > 0 && s.config.maxRpm <= maxBar) {
-      const yr = yBar(s.config.maxRpm);
+    if (rpmLine) {
+      const yr = yBar(rpmLine);
       out.push('<line x1="' + pad.left + '" y1="' + yr + '" x2="' + (W - pad.right) + '" y2="' + yr + '" stroke="var(--rose)" stroke-opacity="0.55" stroke-dasharray="4,4"/>');
-      out.push('<text x="' + (W - pad.right - 4) + '" y="' + (yr - 4) + '" text-anchor="end" fill="var(--rose)" font-size="10" font-family="var(--mono)">cap ' + s.config.maxRpm + '/m</text>');
+      out.push('<text x="' + (W - pad.right - 4) + '" y="' + (yr - 4) + '" text-anchor="end" fill="var(--rose)" font-size="10" font-family="var(--mono)">' + t('cap') + ' ' + s.config.maxRpm + ' RPM</text>');
     }
 
     const pts = [];
-    const labelEvery = Math.max(1, Math.ceil(n / 8));
+    const labelEvery = Math.max(1, Math.ceil(n / 8), Math.ceil(48 / step));
     series.forEach((b, i) => {
       const cx = pad.left + step * i + step / 2;
       const x = cx - barW / 2;
@@ -2203,26 +2491,29 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         [b.output, 'var(--green)'],
         [b.overload, 'var(--amber)'],
         [b.rate429 + b.timeout, 'var(--rose)'],
+        [b.other, 'var(--text-dim)'],
       ];
       for (const [val, color] of segs) {
         if (!val) continue;
         const yTop = yBar(acc + val);
         const yBot = yBar(acc);
-        const h = Math.max(1, yBot - yTop);
-        out.push('<rect x="' + x.toFixed(1) + '" y="' + yTop.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="1.5" fill="' + color + '" fill-opacity="0.88"/>');
+        const h = yBot - yTop;
+        out.push('<rect x="' + x.toFixed(1) + '" y="' + yTop.toFixed(2) + '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(2) + '" rx="1.5" fill="' + color + '" fill-opacity="0.88"/>');
         acc += val;
       }
-      if (b.overloadPct != null) pts.push([cx, yPct(b.overloadPct)]);
+      if (b.overloadPct != null) pts.push([cx, yPct(b.overloadPct), i]);
       const isLast = i === n - 1;
-      const tooClose = !isLast && (n - 1 - i) < Math.max(2, Math.floor(labelEvery * 0.6));
+      const tooClose = !isLast && (n - 1 - i) * step < 42;
       if ((i % labelEvery === 0 && !tooClose) || isLast) {
         out.push('<text x="' + cx.toFixed(1) + '" y="' + (H - 7) + '" text-anchor="middle" fill="var(--text-dim)" font-size="10" font-family="var(--mono)">' + fmtHm(b.ts) + '</text>');
       }
-      out.push('<rect class="bar-hit" data-idx="' + i + '" x="' + (pad.left + step * i).toFixed(1) + '" y="' + pad.top + '" width="' + step.toFixed(1) + '" height="' + ch + '" fill="transparent" style="cursor:crosshair"/>');
+       out.push('<rect class="bar-hit" tabindex="0" role="img" aria-label="' + esc(fmtHm(b.ts) + ': ' + b.output + ' ' + t('output') + ', ' + b.overload + ' ' + t('overload') + ', ' + (b.rate429 + b.timeout) + ' ' + t('limits') + ', ' + b.other + ' ' + t('other')) + '" data-idx="' + i + '" x="' + (pad.left + step * i).toFixed(1) + '" y="' + pad.top + '" width="' + step.toFixed(1) + '" height="' + ch + '" fill="transparent" style="cursor:crosshair"/>');
     });
 
-    if (pts.length >= 2) {
-      const d = pts.map(([x, y], i) => (i === 0 ? 'M' : 'L') + x.toFixed(1) + ',' + y.toFixed(1)).join(' ');
+    if (pts.length) {
+      // A missing denominator is a gap, not a measured rate.
+      const d = pts.map(([x, y, index], i) =>
+        (i && pts[i - 1][2] === index - 1 ? 'L' : 'M') + x.toFixed(1) + ',' + y.toFixed(1)).join(' ');
       out.push('<path d="' + d + '" fill="none" stroke="var(--sky)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" style="pointer-events:none"/>');
       for (const [x, y] of pts) {
         out.push('<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="2.3" fill="var(--sky)" style="pointer-events:none"/>');
@@ -2230,7 +2521,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+    svg.setAttribute('aria-label', t('timeline'));
     svg.innerHTML = out.join('');
+
+    $('timelineTable').innerHTML = '<table><thead><tr><th>' + t('time') + '</th><th>' + esc(t('output')) + '</th><th>' + esc(t('overload')) + '</th><th>429</th><th>' + t('timeout') + '</th><th>' + t('other') + '</th><th>' + esc(t('overloadPct')) + '</th><th>TTFO p50</th></tr></thead><tbody>' +
+      series.map((b) => '<tr><td class="mono">' + esc(fmtHm(b.ts)) + '</td><td>' + b.output + '</td><td>' + b.overload + '</td><td>' + b.rate429 + '</td><td>' + b.timeout + '</td><td>' + b.other + '</td><td>' + (b.overloadPct == null ? '—' : b.overloadPct + '%') + '</td><td>' + fmtMs(b.ttfoP50) + '</td></tr>').join('') + '</tbody></table>';
 
     const tt = $('chartTooltip');
     tt.classList.remove('show');
@@ -2244,15 +2539,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         const b = series[idx];
         if (!b) return;
         hit.setAttribute('fill', 'rgba(148,163,184,0.10)');
-        tt.innerHTML =
+         tt.innerHTML =
           '<div class="tt-title">' + fmtHm(b.ts) + (s.bucketMs > 60_000 ? ' – ' + fmtHm(b.ts + s.bucketMs) : '') + '</div>' +
-          '<div class="tt-row"><span>Output</span><strong style="color:var(--green)">' + b.output + '</strong></div>' +
-          '<div class="tt-row"><span>Overload</span><strong style="color:var(--amber)">' + b.overload + '</strong></div>' +
-          '<div class="tt-row"><span>429 / Timeout</span><strong style="color:var(--rose)">' + b.rate429 + ' / ' + b.timeout + '</strong></div>' +
-          '<div class="tt-row"><span>Overload %</span><strong style="color:var(--sky)">' + (b.overloadPct != null ? b.overloadPct + '%' : '—') + '</strong></div>' +
-          '<div class="tt-row"><span>TTFO p50</span><strong>' + fmtMs(b.ttfoP50) + '</strong></div>';
+           '<div class="tt-row"><span>' + t('output') + '</span><strong style="color:var(--green)">' + b.output + '</strong></div>' +
+           '<div class="tt-row"><span>' + t('overload') + '</span><strong style="color:var(--amber)">' + b.overload + '</strong></div>' +
+           '<div class="tt-row"><span>429 / ' + t('timeout') + '</span><strong style="color:var(--rose)">' + b.rate429 + ' / ' + b.timeout + '</strong></div>' +
+           '<div class="tt-row"><span>' + t('other') + '</span><strong>' + b.other + '</strong></div>' +
+           '<div class="tt-row"><span>' + t('overloadPct') + '</span><strong style="color:var(--sky)">' + (b.overloadPct != null ? b.overloadPct + '%' : '—') + '</strong></div>' +
+           '<div class="tt-row"><span>TTFO p50</span><strong>' + fmtMs(b.ttfoP50) + '</strong></div>';
         const left = pad.left + step * idx + step / 2;
-        tt.style.left = (left > W * 0.62 ? Math.max(8, left - 185) : Math.min(W - 180, left + 12)) + 'px';
+        const width = tt.offsetWidth;
+        tt.style.left = (left + width + 12 <= W ? left + 12 : Math.max(0, left - width - 12)) + 'px';
         tt.style.top = '14px';
         tt.classList.add('show');
       });
@@ -2260,6 +2557,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         hit.setAttribute('fill', 'transparent');
         tt.classList.remove('show');
       });
+      hit.addEventListener('focus', () => hit.dispatchEvent(new Event('mouseenter')));
+      hit.addEventListener('blur', () => hit.dispatchEvent(new Event('mouseleave')));
     });
   }
 
@@ -2270,15 +2569,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     state.keys.ana = key;
 
     const stages = [
-      ['Queue Wait', k.queueMs.p50, k.queueMs.p90, 'var(--violet)'],
-      ['HTTP Headers', k.headersMs.p50, k.headersMs.p90, 'var(--sky)'],
-      ['Server Decision', k.afterHeadersMs.p50, k.afterHeadersMs.p90, 'var(--amber)'],
-      ['Stream Output', k.streamMs.p50, k.streamMs.p90, 'var(--green)'],
+      [t('queue'), k.queueMs.p50, k.queueMs.p90, 'var(--violet)'],
+      [t('headers'), k.headersMs.p50, k.headersMs.p90, 'var(--sky)'],
+      [t('decision'), k.afterHeadersMs.p50, k.afterHeadersMs.p90, 'var(--amber)'],
+      [t('stream'), k.streamMs.p50, k.streamMs.p90, 'var(--green)'],
     ];
-    const maxLat = Math.max(1000, ...stages.map((x) => x[2] || x[1] || 0));
+    const maxLat = Math.max(...stages.map((x) => x[2] || 0));
+    $('latencyScale').textContent = 'p50 / p90' + (maxLat ? ' · 0–' + fmtMs(maxLat) : '');
     $('waterfall').innerHTML = stages.map(([lbl, p50, p90, col]) => {
-      const w50 = p50 ? Math.min(100, (100 * p50) / maxLat) : 0;
-      const w90 = p90 ? Math.min(100, (100 * p90) / maxLat) : 0;
+      const w50 = maxLat ? 100 * p50 / maxLat : 0;
+      const w90 = maxLat ? 100 * p90 / maxLat : 0;
       return '<div class="wf-row">' +
         '<span class="wf-lbl">' + lbl + '</span>' +
         '<div class="bar-track" style="position:relative;height:8px">' +
@@ -2290,21 +2590,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }).join('');
 
     const ab = s.attemptBreakdown || [];
-    const maxC = Math.max(1, ...ab.map((x) => x.count));
+    const calls = ab.reduce((sum, group) => sum + group.count, 0);
     $('attemptFunnel').innerHTML = ab.map((g) => {
-      const w = g.count ? Math.max(2, (100 * g.count) / maxC) : 0;
+      const w = calls ? 100 * g.count / calls : 0;
+      const share = !calls ? '—' : w > 0 && w < 0.1 ? '&lt;0.1%' : w < 100 && w > 99.9 ? '&gt;99.9%' : Number(w.toFixed(1)) + '%';
       const col = g.label === '1' ? 'var(--green)' : g.label === '2' ? 'var(--sky)' : g.label === '3' ? 'var(--amber)' : 'var(--rose)';
       return '<div class="funnel-row">' +
-        '<span class="mono muted">Try ' + esc(g.label) + '</span>' +
-        '<div class="bar-track" style="height:7px"><div class="bar-fill" style="width:' + w.toFixed(1) + '%;background:' + col + '"></div></div>' +
-        '<span class="mono right">' + (g.count ? g.ok + '/' + g.count : '0/0') + ' <span class="dim">· ' + fmtMs(g.ttfoP50) + '</span></span>' +
+         '<span class="mono muted">' + esc(g.label) + '</span>' +
+        '<div class="bar-track" style="height:7px"><div class="bar-fill" style="width:' + w + '%;background:' + col + '"></div></div>' +
+        '<span class="mono right">' + share + ' · ' + g.ok + '/' + g.count + ' <span class="dim">· ' + fmtMs(g.ttfoP50) + '</span></span>' +
       '</div>';
     }).join('');
 
     const acts = Object.entries(k.activities || {}).sort((a, b) => b[1] - a[1]);
     $('activityPills').innerHTML = acts.length
       ? acts.slice(0, 5).map(([name, cnt]) => '<span class="mini-pill">' + esc(name) + ' <strong>' + cnt + '</strong></span>').join('')
-      : '<span class="dim">No activity data yet.</span>';
+      : '<span class="dim">' + t('noActivity') + '</span>';
   }
 
   function renderFeed() {
@@ -2321,7 +2622,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const q = state.search;
     const all = state.snap?.recentRequests || [];
     const topId = all[0]?.request_id || '';
-    const key = state.filter + '|' + q + '|' + state.expandedId + '|' + all.length + '|' + topId;
+     const key = state.filter + '|' + q + '|' + state.expandedId + '|' + all.length + '|' + (state.snap?.recentAttempts?.length || 0) + '|' + topId;
     if (state.keys.req === key) return;
     state.keys.req = key;
 
@@ -2335,8 +2636,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     });
 
     const tb = $('reqTbody');
+    const focusedId = tb.contains(document.activeElement) ? document.activeElement.dataset.rid : null;
     if (!rows.length) {
-      tb.innerHTML = '<tr><td colspan="11" class="dim" style="text-align:center;padding:24px">No matching requests in this window.</td></tr>';
+      tb.innerHTML = '<tr><td colspan="11" class="dim" style="text-align:center;padding:24px">' + t('noRequests') + '</td></tr>';
       return;
     }
 
@@ -2355,7 +2657,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (r.gzip_bytes) detailParts.push('gzip ' + fmtBytes(r.gzip_bytes));
       const model = r.path === '/responses' ? (r.model || 'responses') : '-';
       const expanded = state.expandedId === r.request_id;
-      let html = '<tr class="clickable" data-rid="' + esc(r.request_id) + '">' +
+       let html = '<tr class="clickable" tabindex="0" role="button" aria-expanded="' + String(expanded) + '" data-rid="' + esc(r.request_id) + '">' +
         '<td class="mono muted">' + fmtTime(r._ts) + '</td>' +
         '<td class="mono">' + esc((r.request_id || '').slice(0, 8)) + '</td>' +
         '<td class="mono">' + esc(r.method + ' ' + r.path) + '</td>' +
@@ -2370,30 +2672,41 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       '</tr>';
       if (expanded) {
         const clean = { ...r }; delete clean._ts;
+        const attemptRows = (state.snap?.recentAttempts || []).filter((a) => a.request_id === r.request_id).sort((a, b) => (a.attempt || 0) - (b.attempt || 0));
+        const timeline = attemptRows.length ? attemptRows.map((a) => {
+          const kind = a.result === 'output' ? 'ok' : a.result === 'overload' ? 'warn' : a.status === 429 || String(a.reason || '').includes('timeout') ? 'err' : '';
+          const label = a.result === 'output' ? t('output') : a.result === 'overload' ? t('overload') : (a.reason || t('error'));
+          const details = [a.model || '-', a.status != null ? 'HTTP ' + a.status : '', a.retry_after_s != null ? t('retryAfter') + ' ' + a.retry_after_s + 's' : ''].filter(Boolean).join(' · ');
+          return '<div class="attempt-step ' + kind + '"><span class="step-num">' + esc(a.attempt ?? '—') + '</span><div class="step-main"><strong>' + esc(label) + '</strong><span>' + esc(details) + '</span></div><span class="step-time">' + fmtMs(a.elapsed_ms) + '</span></div>';
+        }).join('') : '<div class="dim">' + esc(t('noAttempts')) + '</div>';
         html += '<tr class="detail-row"><td colspan="11">' +
-          '<div class="detail-head"><strong class="mono">Request Telemetry · ' + esc(r.request_id) + '</strong>' +
-          '<button class="copy-json-btn" data-copy="' + esc(r.request_id) + '">Copy JSON</button></div>' +
-          '<pre class="detail-pre">' + esc(JSON.stringify(clean, null, 2)) + '</pre>' +
+          '<div class="detail-head"><strong class="mono">' + esc(t('request')) + ' · ' + esc(r.request_id) + '</strong>' +
+          '<button class="copy-json-btn" data-copy="' + esc(r.request_id) + '">' + esc(t('copyJson')) + '</button></div>' +
+          '<div class="detail-layout"><div class="detail-section"><div class="detail-section-title">' + esc(t('attemptTimeline')) + '</div><div class="attempt-timeline">' + timeline + '</div></div>' +
+          '<div class="detail-section"><div class="detail-section-title">' + esc(t('telemetry')) + '</div><pre class="detail-pre">' + esc(JSON.stringify(clean, null, 2)) + '</pre></div></div>' +
         '</td></tr>';
       }
       return html;
     }).join('');
 
     tb.querySelectorAll('tr.clickable').forEach((tr) => {
-      tr.addEventListener('click', () => {
+       if (focusedId && tr.dataset.rid === focusedId) tr.focus({ preventScroll: true });
+       const toggle = () => {
         const id = tr.dataset.rid;
         state.expandedId = state.expandedId === id ? null : id;
         state.keys.req = null;
         renderRequests();
-      });
+       };
+       tr.addEventListener('click', toggle);
+       tr.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
     });
     tb.querySelectorAll('.copy-json-btn').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const found = (state.snap?.recentRequests || []).find((x) => x.request_id === btn.dataset.copy);
         if (found) navigator.clipboard?.writeText(JSON.stringify(found, null, 2));
-        btn.textContent = 'Copied';
-        setTimeout(() => { btn.textContent = 'Copy JSON'; }, 1200);
+         btn.textContent = t('copied');
+         setTimeout(() => { btn.textContent = t('copyJson'); }, 1200);
       });
     });
   }
@@ -2409,7 +2722,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const rows = all.filter((a) => !q || JSON.stringify(a).toLowerCase().includes(q));
     const tb = $('attTbody');
     if (!rows.length) {
-      tb.innerHTML = '<tr><td colspan="12" class="dim" style="text-align:center;padding:24px">No attempts recorded in this window.</td></tr>';
+      tb.innerHTML = '<tr><td colspan="12" class="dim" style="text-align:center;padding:24px">' + t('noAttemptsInWindow') + '</td></tr>';
       return;
     }
     tb.innerHTML = rows.slice(0, 100).map((a) => {
