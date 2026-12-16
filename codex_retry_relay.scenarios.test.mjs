@@ -1486,6 +1486,30 @@ test('--hedge-rpm: no copy before the first refusal and none by default', { time
   }
 });
 
+test('--hedge-before: a silent first attempt gets one bounded spare copy', { timeout: 12000 }, async (t) => {
+  const closed = [];
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) {
+      const timer = setInterval(() => res.write(': keep-alive\n\n'), 40);
+      res.on('close', () => { clearInterval(timer); closed.push(n); });
+      return;
+    }
+    await delay(80);
+    res.end(OK);
+  }, ['--hedge-rpm', '12', '--hedge-before', '250']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  await delay(120);
+  assert.equal(upstream.count, 2);
+  assert.deepEqual(closed, [1]);
+  const s = responseSummary(log());
+  assert.equal(s.hedges, 1);
+  assert.equal(s.won_by_hedge, true);
+  assert.equal(s.won_attempt, 2);
+});
+
 test('--hedge-rpm: a busy minute blocks the copy, the ordinary retry still works', { timeout: 15000 }, async (t) => {
   const { port, upstream, log } = await setup(t, async (req, res, n) => {
     res.setHeader('content-type', 'text/event-stream');
@@ -1564,6 +1588,25 @@ test('queue heartbeats do not use up the prelude limit; a timeout records where 
   assert.ok(second.last_heartbeat_ms >= second.last_event_ms);
 });
 
+test('--prelude-idle retries a stream that only sends heartbeats before output', { timeout: 12000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) {
+      const timer = setInterval(() => res.write(': keep-alive\n\n'), 40);
+      res.on('close', () => clearInterval(timer));
+      return;
+    }
+    res.end(OK);
+  }, ['--prelude-idle', '1', '--attempt-timeout', '4']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  assert.equal(upstream.count, 2);
+  const first = attemptsOf(log()).find((a) => a.attempt === 1);
+  assert.equal(first.reason, 'prelude_idle_timeout');
+  assert.ok(first.heartbeats > 0);
+});
+
 test('images are counted, their data never reaches the log', async (t) => {
   const { port, log } = await setup(t, (req, res) => { res.setHeader('content-type', 'text/event-stream'); res.end(OK); });
   const image_url = 'data:image/png;base64,U0VDUkVUSU1BR0U=';
@@ -1583,11 +1626,13 @@ test('config API validates and reports the spare-copy settings', async (t) => {
   const post = (body) => request(port, { path: '/_relay/config', body: JSON.stringify(body),
     headers: { 'content-type': 'application/json', 'x-relay-ui': '1', origin: `http://127.0.0.1:${port}` } });
   assert.equal((await post({ hedgeRpm: -1 })).status, 400);
-  assert.equal((await post({ hedgeRpm: 12, hedgeAfter: 2 })).status, 200);
+  assert.equal((await post({ hedgeRpm: 12, hedgeAfter: 2, hedgeBefore: 250, preludeIdle: 9 })).status, 200);
   const cfg = JSON.parse((await request(port, { method: 'GET', path: '/_relay/config' })).body);
   const c = cfg.config ?? cfg;
   assert.equal(c.hedgeRpm, 12);
   assert.equal(c.hedgeAfter, 2);
+  assert.equal(c.hedgeBefore, 250);
+  assert.equal(c.preludeIdle, 9);
 });
 
 test('the dashboard icon is answered locally', async (t) => {

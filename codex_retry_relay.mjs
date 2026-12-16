@@ -23,12 +23,15 @@
 //
 // usage: node codex_retry_relay.mjs [--port 8787] [--max 15] [--hold 180] [--idle 300] [--rotate] [--rotate-every 3]
 //                                   [--prelude-events 32] [--prelude-bytes 131072] [--parallel 1] [--hedge-delay 0]
-//                                   [--hedge-rpm 0] [--hedge-after 1] [--up URL] [--proxy URL]
+//                                   [--hedge-rpm 0] [--hedge-after 1] [--hedge-before 0] [--prelude-idle 0]
+//                                   [--up URL] [--proxy URL]
 // --parallel N: up to N attempts of a model call in flight at once; the first with model output is streamed,
 //   the rest are aborted. --max then counts rounds (N×max attempts). --hedge-delay: extra attempts start this much later.
 // --hedge-rpm N (with --parallel 1): after --hedge-after refusals of a call, send one extra copy next to the
 //   running attempt, but only while fewer than N model calls left in the last minute and nothing is queued (0 = off).
 //   Extra copies are not counted against --max. Every copy is real upstream traffic and may count towards usage.
+// --hedge-before N: with --hedge-rpm, send one spare copy after N ms without model output, even before a refusal
+//   (0 = off). This is deliberately opt-in because the copy is real upstream traffic.
 // --proxy URL: route all upstream requests through an HTTP/HTTPS proxy (e.g. http://user:pass@host:port).
 // Invalid arguments: message in relay.log, exit code 2.
 // Budget: gives up as soon as EITHER --max attempts OR --hold seconds is exceeded;
@@ -94,6 +97,8 @@ let HEDGE_DELAY = intArg('hedge-delay', 0, 0, 60000);
 // adaptive second copy: allowed only below this many sends per minute (0 = off) and after this many refusals
 let HEDGE_RPM = intArg('hedge-rpm', 0, 0, 10000);
 let HEDGE_AFTER = intArg('hedge-after', 1, 0, 100);
+// speculative spare copy after this many ms without model output (0 = off)
+let HEDGE_BEFORE = intArg('hedge-before', 0, 0, 60000);
 const BODY_LIMIT = intArg('body-limit', 64 * 1024 * 1024, 1024, 512 * 1024 * 1024);
 const FRAME_LIMIT = intArg('frame-limit', 8 * 1024 * 1024, 1024, 64 * 1024 * 1024);
 let RESPECT_AFTER = has('respect-retry-after');
@@ -148,6 +153,8 @@ const ROTATION = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.1-sol', '
 // stop holding them back and start streaming (a new content event type must not wait for --hold)
 const PRELUDE_MAX_EVENTS = intArg('prelude-events', 32, 1);
 const PRELUDE_MAX_BYTES = intArg('prelude-bytes', 128 * 1024, 1024, 1024 * 1024);   // counts ALL held bytes, incl. an unfinished frame
+// abort a model attempt if no non-heartbeat SSE event arrives for this many seconds before output (0 = off)
+let PRELUDE_IDLE = intArg('prelude-idle', 0, 0, 86400);
 // an overload that took this long already cost its wait: retry at once instead of sleeping on top of it
 const SLOW_FAIL_MS = 2000;
 
@@ -189,7 +196,7 @@ if (has('proxy')) {
     PROXY = null;
   }
 }
-const KNOWN = new Set(['gzip-post', 'suppress-models-etag', 'max-rpm', 'headers-timeout', 'attempt-timeout', 'models-ttl', 'body-limit', 'frame-limit', 'retry-burst', 'respect-retry-after', 'port', 'max', 'hold', 'rotate-every', 'idle', 'prelude-events', 'prelude-bytes', 'up', 'proxy', 'rotate', 'no-rotate', 'parallel', 'hedge-delay', 'hedge-rpm', 'hedge-after']);
+const KNOWN = new Set(['gzip-post', 'suppress-models-etag', 'max-rpm', 'headers-timeout', 'attempt-timeout', 'models-ttl', 'body-limit', 'frame-limit', 'retry-burst', 'respect-retry-after', 'port', 'max', 'hold', 'rotate-every', 'idle', 'prelude-events', 'prelude-bytes', 'prelude-idle', 'up', 'proxy', 'rotate', 'no-rotate', 'parallel', 'hedge-delay', 'hedge-rpm', 'hedge-after', 'hedge-before']);
 for (const a of argv) if (a.startsWith('--') && !KNOWN.has(a.slice(2))) badArgs.push(`unknown option ${a}`);
 const UP_PREFIX = UP?.pathname.replace(/\/$/, '');
 
@@ -239,8 +246,8 @@ const CONFIG_PATH = HERE + 'relay.config.json';
 const CLI_DEFAULTS = {
   maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
   modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
-  max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
-    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
+  max: MAX, hold: HOLD, idle: IDLE, preludeIdle: PRELUDE_IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER, hedgeBefore: HEDGE_BEFORE,
   rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
   retryBurst: RETRY_BURST, proxy: PROXY_RAW,
 };
@@ -250,8 +257,8 @@ function currentConfigSnapshot() {
     port: PORT, up: UP.href, proxy: PROXY_SAFE, hasProxyAuth: Boolean(PROXY_AUTH),
     maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
     modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
-    max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
-    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
+    max: MAX, hold: HOLD, idle: IDLE, preludeIdle: PRELUDE_IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER, hedgeBefore: HEDGE_BEFORE,
     rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
     retryBurst: RETRY_BURST, pid: process.pid, startedAt: STARTED_AT,
     hasSavedConfig: fs.existsSync(CONFIG_PATH),
@@ -266,10 +273,12 @@ const INT_RULES = {
   max: [1, 1000],
   hold: [1, 3600],
   idle: [0, 86400],
+  preludeIdle: [0, 86400],
   parallel: [1, 4],
   hedgeDelay: [0, 60000],
   hedgeRpm: [0, 10000],
   hedgeAfter: [0, 100],
+  hedgeBefore: [0, 60000],
   rotateEvery: [1, 100],
   retryBurst: [1, 10000],
 };
@@ -283,8 +292,8 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
   const next = {
     maxRpm: MAX_RPM, headersTimeout: HEADER_TIMEOUT, attemptTimeout: ATTEMPT_TIMEOUT,
     modelsTtl: MODELS_TTL, suppressModelsEtag: SUPPRESS_MODELS_ETAG, gzipPost: GZIP_POST,
-    max: MAX, hold: HOLD, idle: IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
-    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER,
+    max: MAX, hold: HOLD, idle: IDLE, preludeIdle: PRELUDE_IDLE, parallel: PARALLEL, hedgeDelay: HEDGE_DELAY,
+    hedgeRpm: HEDGE_RPM, hedgeAfter: HEDGE_AFTER, hedgeBefore: HEDGE_BEFORE,
     rotate: ROTATE, rotateEvery: ROTATE_EVERY, respectRetryAfter: RESPECT_AFTER,
     retryBurst: RETRY_BURST,
   };
@@ -322,10 +331,12 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
   MAX = next.max;
   HOLD = next.hold;
   IDLE = next.idle;
+  PRELUDE_IDLE = next.preludeIdle;
   PARALLEL = next.parallel;
   HEDGE_DELAY = next.hedgeDelay;
   HEDGE_RPM = next.hedgeRpm;
   HEDGE_AFTER = next.hedgeAfter;
+  HEDGE_BEFORE = next.hedgeBefore;
   ROTATE = next.rotate;
   ROTATE_EVERY = next.rotateEvery;
   RESPECT_AFTER = next.respectRetryAfter;
@@ -353,7 +364,7 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
     telemetry.notifyConfigChange();
   }
   if (!silent) {
-    log(`config updated (${persist ? 'saved' : 'loaded'}): proxy=${PROXY_SAFE || 'direct'} parallel=${PARALLEL} hedgeRpm=${HEDGE_RPM} hedgeAfter=${HEDGE_AFTER} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s hold=${HOLD}s max=${MAX} idle=${IDLE}s modelsTtl=${MODELS_TTL}s suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} rotate=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST}`);
+    log(`config updated (${persist ? 'saved' : 'loaded'}): proxy=${PROXY_SAFE || 'direct'} parallel=${PARALLEL} hedgeRpm=${HEDGE_RPM} hedgeAfter=${HEDGE_AFTER} hedgeBefore=${HEDGE_BEFORE}ms maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s preludeIdle=${PRELUDE_IDLE}s hold=${HOLD}s max=${MAX} idle=${IDLE}s modelsTtl=${MODELS_TTL}s suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} rotate=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST}`);
   }
   return { ok: true, config: currentConfigSnapshot() };
 }
@@ -1159,6 +1170,7 @@ async function handleHttp(req, res) {
     if (observation && hedge) observation.hedge = true;
     live.add(att);
     if (!hedge && summary.refused >= hedgeAfter) armHedge(hedgeDelay);
+    if (!hedge && HEDGE_BEFORE > 0 && summary.refused === 0 && attempt === 1) armHedge(HEDGE_BEFORE);
     const modelCall = isModelCall(req);
     const attemptEnd = modelCall && ATTEMPT_TIMEOUT ? Math.min(deadline, att.t0 + ATTEMPT_TIMEOUT * 1000) : deadline;
     const headersEnd = modelCall && HEADER_TIMEOUT ? Math.min(attemptEnd, att.t0 + HEADER_TIMEOUT * 1000) : attemptEnd;
@@ -1169,9 +1181,20 @@ async function handleHttp(req, res) {
         att.ac.abort();
       }, Math.max(0, end - Date.now()));
     };
+    let preludeIdleTimer = null;
+    const armPreludeIdle = () => {
+      clearTimeout(preludeIdleTimer);
+      if (!PRELUDE_IDLE || att.committed || att.cancelled) return;
+      preludeIdleTimer = setTimeout(() => {
+        if (att.committed || att.cancelled || clientGone) return;
+        att.preludeIdle = true;
+        att.ac.abort();
+      }, PRELUDE_IDLE * 1000);
+    };
     arm(headersEnd);
     const done = (o) => {
       clearTimeout(att.timer);
+      clearTimeout(preludeIdleTimer);
       live.delete(att);
       const reason = o.reason || o.why || o.type;
       if (observation) {
@@ -1213,6 +1236,7 @@ async function handleHttp(req, res) {
       r = await upstreamFetch(url, { ...(PROXY ? { timing } : {}), method: req.method, headers, body, signal: att.ac.signal, redirect: 'manual' }, timing);
     } catch (e) {
       if (clientGone || att.cancelled) return done({ type: 'cancelled' });
+      if (att.preludeIdle) return timeout('prelude_idle');
       if (att.timedOut) return timeout('headers');
       trace(`${tag}: net fail ${errText(e)}`);
       const failure = permanentFailure(e);
@@ -1286,7 +1310,11 @@ async function handleHttp(req, res) {
     let preludeEvents = 0;
     let preludeBytes = 0;
     const reader = r.body.getReader();
-    const win = (why, kind, ev) => done({ type: 'win', why, kind, ev, r, reader, pending });
+    const win = (why, kind, ev) => {
+      att.committed = true;
+      return done({ type: 'win', why, kind, ev, r, reader, pending });
+    };
+    armPreludeIdle();
     try {
       while (true) {
         const { value, done: eof } = await reader.read();
@@ -1313,6 +1341,7 @@ async function handleHttp(req, res) {
             timing.prelude_events++;
             timing.last_event_ms = Date.now() - att.t0;
             timing.last_event = /^[a-z_.]{1,60}$/.test(ev.type) ? ev.type : 'other';
+            armPreludeIdle();
           }
           if (ev.kind === 'overload' && canRetry) {
             lastHttp = null;
@@ -1344,11 +1373,13 @@ async function handleHttp(req, res) {
       }
     } catch (e) {
       if (clientGone || att.cancelled) return done({ type: 'cancelled' });
+      if (att.preludeIdle) return timeout('prelude_idle');
       if (att.timedOut) return timeout('content');
       trace(`attempt ${n}: pre-content ${errText(e)}`);
       if (!canRetry) return done({ type: 'fatal', reason: 'pre_content_error' });
       return done({ type: 'retry', reason: 'pre_content_error', slow: false });
     }
+    if (att.preludeIdle) return timeout('prelude_idle');
     if (att.timedOut) return timeout('content');
     // SSE stream that ended cleanly without any output event: passed through as is
     return done({ type: 'ended', r, rest: Buffer.concat(pending) });
@@ -1366,6 +1397,8 @@ async function handleHttp(req, res) {
     clearTimeout(hedgeTimer);
     hedgeTimer = setTimeout(() => {
       if (scheduled.signal.aborted || clientGone || winner || stopReason || live.size !== 1 || racers.size !== 1) return;
+      const [runningAttempt] = live;
+      if (runningAttempt?.committed) return;
       let running;
       const sent = Date.now() >= retryAt && !(proxyFailure?.until > Date.now()) &&
         queue.trySpare(hedgeRpm, () => {
@@ -1632,7 +1665,7 @@ server.on('clientError', (e, socket) => { try { socket.destroy(); } catch {} });
 const PIDFILE = HERE + 'relay.pid';
 server.listen(PORT, '127.0.0.1', () => {
   try { fs.writeFileSync(PIDFILE, String(process.pid)); } catch {}
-  log(`relay listening on 127.0.0.1:${PORT} pid=${process.pid} directKeepAlive=${directAgent ? keepAliveMs + 'ms' : 'builtin'} up=${UP.href}${PROXY_SAFE ? ' proxy=' + PROXY_SAFE : ''} suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s modelsTtl=${MODELS_TTL}s max=${MAX} hold=${HOLD}s idle=${IDLE ? IDLE + 's' : 'off'} rotateEvery=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST} parallel=${PARALLEL}${PARALLEL > 1 || HEDGE_RPM ? ' hedgeDelay=' + HEDGE_DELAY + 'ms' : ''} hedgeRpm=${HEDGE_RPM || 'off'} hedgeAfter=${HEDGE_AFTER}`);
+  log(`relay listening on 127.0.0.1:${PORT} pid=${process.pid} directKeepAlive=${directAgent ? keepAliveMs + 'ms' : 'builtin'} up=${UP.href}${PROXY_SAFE ? ' proxy=' + PROXY_SAFE : ''} suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s preludeIdle=${PRELUDE_IDLE ? PRELUDE_IDLE + 's' : 'off'} modelsTtl=${MODELS_TTL}s max=${MAX} hold=${HOLD}s idle=${IDLE ? IDLE + 's' : 'off'} rotateEvery=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST} parallel=${PARALLEL}${PARALLEL > 1 || HEDGE_RPM ? ' hedgeDelay=' + HEDGE_DELAY + 'ms' : ''} hedgeRpm=${HEDGE_RPM || 'off'} hedgeAfter=${HEDGE_AFTER} hedgeBefore=${HEDGE_BEFORE ? HEDGE_BEFORE + 'ms' : 'off'}`);
 });
 process.on('exit', () => {
   telemetry?.close();

@@ -1597,6 +1597,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <input id="cfgHedgeAfter" type="number" min="0" max="100">
         </div>
         <div class="field">
+          <label for="cfgHedgeBefore">Spare Copy After Silence (ms) <span>0..60000</span></label>
+          <input id="cfgHedgeBefore" type="number" min="0" max="60000" step="100">
+        </div>
+        <div class="field">
           <label for="cfgMaxRpm">Max RPM (0 = off) <span>0..10000</span></label>
           <input id="cfgMaxRpm" type="number" min="0" max="10000">
         </div>
@@ -1641,6 +1645,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="field">
           <label for="cfgIdle">Stream Idle (s) <span>0..86400</span></label>
           <input id="cfgIdle" type="number" min="0" max="86400">
+        </div>
+        <div class="field">
+          <label for="cfgPreludeIdle">Prelude Idle (s) <span>0 = off</span></label>
+          <input id="cfgPreludeIdle" type="number" min="0" max="86400">
         </div>
         <div class="field">
           <label for="cfgModelsTtl">Models Cache TTL (s) <span>0..3600</span></label>
@@ -1991,7 +1999,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   function setParallelUi(n, mark = true) {
     state.selectedParallel = n;
     document.querySelectorAll('[data-par]').forEach((b) => b.classList.toggle('active', Number(b.dataset.par) === n));
-    $('cfgHedgeRpm').disabled = $('cfgHedgeAfter').disabled = n > 1;
+    $('cfgHedgeRpm').disabled = $('cfgHedgeAfter').disabled = $('cfgHedgeBefore').disabled = n > 1;
     if (mark) markSettingsDirty();
   }
   document.querySelectorAll('[data-par]').forEach((b) => {
@@ -2013,6 +2021,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('cfgHedgeDelay').value = cfg.hedgeDelay ?? 0;
     $('cfgHedgeRpm').value = cfg.hedgeRpm ?? 0;
     $('cfgHedgeAfter').value = cfg.hedgeAfter ?? 1;
+    $('cfgHedgeBefore').value = cfg.hedgeBefore ?? 0;
     $('cfgMaxRpm').value = cfg.maxRpm ?? 19;
     $('cfgRetryBurst').value = cfg.retryBurst ?? 30;
     $('cfgHeadersTimeout').value = cfg.headersTimeout ?? 15;
@@ -2020,6 +2029,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('cfgHold').value = cfg.hold ?? 240;
     $('cfgMax').value = cfg.max ?? 15;
     $('cfgIdle').value = cfg.idle ?? 300;
+    $('cfgPreludeIdle').value = cfg.preludeIdle ?? 0;
     $('cfgModelsTtl').value = cfg.modelsTtl ?? 180;
     $('cfgGzipPost').checked = Boolean(cfg.gzipPost);
     $('cfgSuppressEtag').checked = Boolean(cfg.suppressModelsEtag);
@@ -2047,6 +2057,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       hedgeDelay: Number($('cfgHedgeDelay').value),
       hedgeRpm: Number($('cfgHedgeRpm').value),
       hedgeAfter: Number($('cfgHedgeAfter').value),
+      hedgeBefore: Number($('cfgHedgeBefore').value),
       maxRpm: Number($('cfgMaxRpm').value),
       retryBurst: Number($('cfgRetryBurst').value),
       headersTimeout: Number($('cfgHeadersTimeout').value),
@@ -2054,6 +2065,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       hold: Number($('cfgHold').value),
       max: Number($('cfgMax').value),
       idle: Number($('cfgIdle').value),
+      preludeIdle: Number($('cfgPreludeIdle').value),
       modelsTtl: Number($('cfgModelsTtl').value),
       gzipPost: $('cfgGzipPost').checked,
       suppressModelsEtag: $('cfgSuppressEtag').checked,

@@ -1,0 +1,22 @@
+{
+  "maxRpm": 20,
+  "headersTimeout": 15,
+  "attemptTimeout": 30,
+  "modelsTtl": 180,
+  "suppressModelsEtag": true,
+  "gzipPost": true,
+  "max": 15,
+  "hold": 240,
+  "idle": 300,
+  "preludeIdle": 15,
+  "parallel": 1,
+  "hedgeDelay": 0,
+  "hedgeRpm": 6,
+  "hedgeAfter": 1,
+  "hedgeBefore": 8000,
+  "rotate": false,
+  "rotateEvery": 3,
+  "respectRetryAfter": false,
+  "retryBurst": 30,
+  "proxy": null
+}
