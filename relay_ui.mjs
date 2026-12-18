@@ -1077,6 +1077,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     table-layout: fixed;
     font-size: 12px;
   }
+  /* The request feed has several compact numeric columns. Keep Attempts from
+     consuming the same width as the endpoint and model columns, while leaving
+     enough room for the detail summary. */
+  table.request-table {
+    min-width: 1100px;
+  }
+  .request-table thead th { padding: 7px 8px; }
+  .request-table tbody td { padding: 6px 8px; }
+  .request-table th:nth-child(6), .request-table td:nth-child(6) { padding-left: 5px; padding-right: 5px; }
   thead th {
     position: sticky; top: 0; z-index: 2;
     background: var(--bg-elev); color: var(--text-sec);
@@ -1540,19 +1549,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     </div>
 
     <div id="panelRequests" class="table-wrap">
-      <table>
+      <table class="request-table">
         <colgroup>
-          <col style="width:7%">
-          <col style="width:7%">
-          <col style="width:12%">
-          <col style="width:11%">
+          <col style="width:6%">
+          <col style="width:6%">
           <col style="width:10%">
+          <col style="width:11%">
+          <col style="width:8%">
+          <col style="width:5.5%">
+          <col style="width:5%">
           <col style="width:8%">
           <col style="width:7%">
-          <col style="width:10.5%">
           <col style="width:7%">
-          <col style="width:6.5%">
-          <col style="width:6.5%">
+          <col style="width:7%">
           <col style="width:auto">
         </colgroup>
         <thead>
