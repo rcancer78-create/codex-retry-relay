@@ -34,9 +34,12 @@ const lines = [];
 let legacy = 0;
 const prefix = path.basename(LOG) + '.';
 const dir = path.dirname(LOG);
-const archives = fs.readdirSync(dir).filter(name =>
-  name.startsWith(prefix) && /^(?:1|\d{13})$/.test(name.slice(prefix.length))
-).sort().map(name => path.join(dir, name));
+let archives = [];
+try {
+  archives = fs.readdirSync(dir).filter(name =>
+    name.startsWith(prefix) && /^(?:1|\d{13})$/.test(name.slice(prefix.length))
+  ).sort().map(name => path.join(dir, name));
+} catch {}
 for (const file of [...archives, LOG]) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
@@ -73,7 +76,7 @@ const dayOf = (d) => {
   if (!days.has(d)) days.set(d, { calls: 0, first: 0, retried: 0, failed: 0, overload: 0, rate: 0 });
   return days.get(d);
 };
-const total = { calls: 0, first: 0, retried: 0, saved: 0, failed: 0, gone: 0, overload: 0, rate: 0, upstreamReq: 0, refusedSum: 0, newCalls: 0 };
+const total = { calls: 0, first: 0, retried: 0, saved: 0, hedgeSaved: 0, failed: 0, gone: 0, goneWaiting: 0, goneStreaming: 0, overload: 0, rate: 0, upstreamReq: 0, refusedSum: 0, newCalls: 0 };
 const kinds = new Map();
 const firstEvent = [];
 const durations = [], texts = [], sse = [];
@@ -136,7 +139,11 @@ for (const l of lines) {
     }
     if (ok && s.route_limits > 0 && s.retries > 0) routeRecovered++;
     const gone = s.outcome === 'client_gone_before_completed';
-    if (gone) total.gone++;
+    if (gone) {
+      total.gone++;
+      if (s.commit_reason) total.goneStreaming++;
+      else total.goneWaiting++;
+    }
     else if (!ok) {
       total.failed++; d.failed++;
       const reason = s.error_code || (s.outcome === 'completed' ? 'unconfirmed' : s.outcome);
@@ -174,9 +181,13 @@ for (const l of lines) {
     if (typeof s.refused === 'number')
       cancelledParallel += s.cancelled_parallel ?? (s.parallel > 1 ? Math.max(0, s.attempts - refused - 1) : 0);
     const retried = s.retries == null ? refused > 0 && s.attempts > 1 : s.retries > 0;
+    const hedgeSaved = !retried && s.won_by_hedge === true;
     if (retried) {
       total.retried++; d.retried++;
       if (ok) total.saved++;
+      lastSignal = l;
+    } else if (hedgeSaved) {
+      if (ok) total.hedgeSaved++;
       lastSignal = l;
     } else if (s.attempts >= 1 && ok) { total.first++; d.first++; }
     if (typeof s.first_event_ms === 'number' && ok) firstEvent.push(s.first_event_ms);
@@ -210,21 +221,40 @@ for (const [day, d] of [...days].sort()) {
 console.log('');
 console.log(`Вызовов модели (POST /responses): ${total.calls}`);
 console.log(`  прошли с первой попытки:   ${total.first} (${pct(total.first, total.calls)})`);
+if (total.hedgeSaved) console.log(`  ускорено запасной копией:  ${total.hedgeSaved} (${pct(total.hedgeSaved, total.calls)})`);
 console.log(`  понадобился повтор:        ${total.retried}, из них релей довёл до ответа: ${total.saved}`);
 console.log(`  завершились ошибкой:       ${total.failed}`);
-if (total.gone) console.log(`  клиент отключился до завершения:    ${total.gone}`);
+if (total.gone) console.log(`  клиент отключился до завершения:    ${total.gone} (до вывода: ${total.goneWaiting}, во время стриминга: ${total.goneStreaming})`);
 if (total.newCalls) {
   console.log(`  запросов к серверу на вызов: ${(total.upstreamReq / total.newCalls).toFixed(1)} (отказов ${total.refusedSum}, оборванных параллельных ${cancelledParallel}; по ${total.newCalls} вызовам с полем refused)`);
 }
 if (spare.calls) console.log(`  Запасные попытки: отправлено ${spare.sent} в ${spare.calls} вызовах, первыми ответили в ${spare.won} (${pct(spare.won, spare.calls)})`);
+{
+  const modelStats = new Map();
+  for (const row of observations.values()) {
+    if ((row.result !== 'output' && row.result !== 'overload') || !row.model) continue;
+    const g = modelStats.get(row.model) ?? { n: 0, ov: 0, outMs: [] };
+    g.n++;
+    if (row.result === 'overload') g.ov++;
+    else if (Number.isFinite(row.elapsed_ms)) g.outMs.push(row.elapsed_ms);
+    modelStats.set(row.model, g);
+  }
+  if (modelStats.size > 1) {
+    console.log('  По моделям (перегрузки / медиана до вывода):');
+    for (const [m, g] of [...modelStats].sort((a, b) => b[1].n - a[1].n)) {
+      const medOut = median(g.outMs);
+      console.log(`    ${m} — ${g.ov}/${g.n} (${pct(g.ov, g.n)})${medOut === null ? '' : ', вывод ' + (medOut / 1000).toFixed(1) + ' с'}`);
+    }
+  }
+}
 if (imageStats.size > 1) for (const key of ['0', '1–3', '4+']) {
   const g = imageStats.get(key);
   if (g) console.log(`  Картинок в запросе ${key} · вызовов ${g.calls}, отказов ${g.refused}/${g.sent} (${pct(g.refused, g.sent)})`);
 }
 {
-  const cut = [...observations.values()].filter((x) => x.reason === 'content_timeout' && Number.isFinite(x.last_event_ms));
+  const cut = [...observations.values()].filter((x) => (x.reason === 'content_timeout' || x.reason === 'prelude_idle_timeout') && Number.isFinite(x.elapsed_ms));
   if (cut.length) {
-    const silent = cut.map((x) => x.elapsed_ms - Math.max(x.last_event_ms, x.last_heartbeat_ms ?? 0));
+    const silent = cut.map((x) => Math.max(0, x.elapsed_ms - Math.max(x.last_event_ms ?? x.headers_ms ?? 0, x.last_heartbeat_ms ?? 0)));
     console.log(`  Таймауты ожидания вывода: ${cut.length}, из них с сигналами очереди ${cut.filter((x) => x.heartbeats > 0).length}; медиана тишины перед обрывом ${(median(silent) / 1000).toFixed(1)} с`);
   }
 }
@@ -242,8 +272,8 @@ if (observations.size) {
   // Adjacent dispatches may overlap. Only compare distinct calls whose preceding
   // decision was already available at dispatch. Never join across restarts.
   const groups = new Map();
-  const add = (key, row) => {
-    const counts = groups.get(key) || { n: 0, overload: 0 };
+  const add = (key, row, order = null) => {
+    const counts = groups.get(key) || { n: 0, overload: 0, order };
     counts.n++;
     if (row.result === 'overload') counts.overload++;
     groups.set(key, counts);
@@ -259,7 +289,7 @@ if (observations.size) {
     add('Первая попытка', row);
     const windowStart = new Date(Math.floor(row.started / 600000) * 600000);
     const label = windowStart.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-    add('10 мин с ' + label, row);
+    add('10 мин с ' + label, row, windowStart.getTime());
     add(row.pending ? 'Есть другие попытки в ожидании' : 'Других ожидающих нет', row);
     add(row.bytes < 500000 ? 'Размер < 500 КБ' : row.bytes < 1000000 ? 'Размер 500–999 КБ' : 'Размер ≥ 1 МБ', row);
     const prev = observations.get(row.run + '/' + row.previous_seq);
@@ -272,7 +302,8 @@ if (observations.size) {
   }
   console.log('Перегрузки среди попыток с известным исходом (перегрузка или начало ответа)');
   console.log('  Время, размер, соседние запросы и ожидание учитываются только для первых попыток.');
-  for (const [label, g] of [...groups].sort(([a], [b]) => a.localeCompare(b, 'ru')))
+  for (const [label, g] of [...groups].sort(([a, ga], [b, gb]) =>
+    ga.order != null && gb.order != null ? ga.order - gb.order : a.localeCompare(b, 'ru')))
     console.log(`  ${label} — ${g.overload}/${g.n} (${pct(g.overload, g.n)})`);
 }
 for (const line of timingReport(observations)) console.log(line);
@@ -356,8 +387,11 @@ if (lastSignal) {
 }
 console.log('');
 
-if (total.saved) {
-  console.log(`ИТОГ: после повторов завершилось ${total.saved} вызовов модели. Релей пока полезен.`);
+if (total.saved || total.hedgeSaved) {
+  const parts = [];
+  if (total.saved) parts.push(`после повторов завершилось ${total.saved}`);
+  if (total.hedgeSaved) parts.push(`запасной копией до отказа — ${total.hedgeSaved}`);
+  console.log(`ИТОГ: ${parts.join(', ')} вызовов модели. Релей пока полезен.`);
   process.exit(1);
 }
 if (total.failed || total.gone || total.overload || total.first !== total.calls) {

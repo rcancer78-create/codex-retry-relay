@@ -5,6 +5,7 @@ relay.pid
 relay.config.json
 research/
 probe_diff.mjs
+probe_headers.mjs
 probe_identity.mjs
 probe_pause.mjs
 ОТЧЁТ.md

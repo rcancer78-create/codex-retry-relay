@@ -148,11 +148,12 @@ export class ModelsCache {
     const finish = item => {
       if (this.inflight.get(key) !== promise) return;
       this.inflight.delete(key);
-      if (item) {
+      const reusable = this.ttl > 0 ? item : null;
+      if (reusable) {
         if (this.entries.size >= 8) this.entries.delete(this.entries.keys().next().value);
-        this.entries.set(key, item);
+        this.entries.set(key, reusable);
       }
-      release(item);
+      release(reusable);
     };
     res.once('close', () => finish(null));
     return finish;
@@ -182,7 +183,8 @@ export class ModelsCache {
     if (!/^application\/json\b/i.test(h.get('content-type') || '')) reasons.push('not_json');
     if (reasons.length) return reject(...new Set(reasons));
     const now = Date.now();
-    const age = Math.max(Number(h.get('age') || 0) * 1000, now - (Date.parse(h.get('date')) || now), 0);
+    const rawAge = Number(h.get('age'));
+    const age = Math.max(Number.isFinite(rawAge) && rawAge > 0 ? rawAge * 1000 : 0, now - (Date.parse(h.get('date')) || now), 0);
     const max = cc.match(/(?:^|,)\s*max-age\s*=\s*"?(\d+)/i);
     let ttl = this.ttl;
     if (max) ttl = Math.min(ttl, Number(max[1]) * 1000 - age);

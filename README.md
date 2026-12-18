@@ -155,6 +155,8 @@ validated before the server starts. Invalid values exit with status 2.
 | `--hedge-delay` | `0` ms | Delay before starting additional parallel attempts. |
 | `--hedge-rpm` | `0` | With `--parallel 1`, allow one spare copy while fewer than this many model calls left in the last minute. `0` disables it. |
 | `--hedge-after` | `1` | Refusals a call must collect before it may use a spare copy. |
+| `--hedge-before` | `0` ms | With `--hedge-rpm` and `--parallel 1`, send one spare copy on the first attempt after this many ms without model output, before any refusal. `0` disables it. |
+| `--prelude-idle` | `0` s | Abort and retry when no non-heartbeat SSE event arrives before output. `0` disables it. |
 | `--rotate` | off | Opt in to the built-in model rotation list. The default keeps the requested model. |
 | `--rotate-every` | `3` | Attempts between model rotations when rotation is enabled. |
 | `--max-rpm` | `19` | Sliding 60-second limit for all `POST /responses` sends. `0` disables it. |
@@ -193,10 +195,12 @@ Example configuration
   "max": 15,
   "hold": 240,
   "idle": 300,
+  "preludeIdle": 0,
   "parallel": 1,
   "hedgeDelay": 0,
   "hedgeRpm": 0,
   "hedgeAfter": 1,
+  "hedgeBefore": 0,
   "rotate": false,
   "rotateEvery": 3,
   "respectRetryAfter": false,
@@ -253,7 +257,7 @@ Useful fields include
 - `input_images` and `image_bytes` count images in the request. Image data is never logged.
 - `first_sse_ms`, `first_event_ms`, `first_text_ms`, `queue_ms`, and `total_ms`
 - `overload_ms`, `pause_ms`, `route_wait_ms`, and `retry_after_s`
-- `req_bytes`, `input_bytes`, `tools_bytes`, `instructions_bytes`, and
+- `req_bytes`, `response_bytes`, `input_bytes`, `tools_bytes`, `instructions_bytes`, and
   `input_items`
 - `models_cache`, `cache_lookup`, `cache_stored`, and fixed `cache_reasons`
 - `gzip_bytes` and `compress_ms` when request compression is enabled

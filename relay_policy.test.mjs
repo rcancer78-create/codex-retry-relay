@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ModelQueue } from './relay_policy.mjs';
+import { ModelQueue, ModelsCache } from './relay_policy.mjs';
+import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 
 test('a single owner gets one deep retry per three contested slots', async () => {
@@ -89,4 +90,30 @@ test('spare sends use only free room and yield to queued work and cooldowns', as
   idle.until = 0;
   idle.pending.push({});
   assert.equal(idle.trySpare(5, yes), false);
+});
+
+test('ModelsCache ignores non-numeric Age headers and skips storing when TTL is disabled mid-flight', async () => {
+  const cache = new ModelsCache(60);
+  const finish = cache.begin('k1', new EventEmitter());
+  const cap = cache.capture({
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json', age: 'invalid' }),
+  }, finish, {});
+  cap.push(Buffer.from('{"models":[]}'));
+  cap.complete();
+  const hit = cache.get('k1');
+  assert.ok(hit);
+  assert.ok(Number.isFinite(hit.at));
+
+  const finish2 = cache.begin('k2', new EventEmitter());
+  const follower = cache.inflight.get('k2');
+  const cap2 = cache.capture({
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+  }, finish2, {});
+  cap2.push(Buffer.from('{"models":[]}'));
+  cache.ttl = 0;
+  cap2.complete();
+  assert.equal(await follower, null);
+  assert.equal(cache.entries.has('k2'), false);
 });

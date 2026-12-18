@@ -18,6 +18,7 @@ const WINDOWS = {
   '24h': 24 * 60 * 60_000,
   all: null,
 };
+const TIMEOUT_REASONS = new Set(['headers_timeout', 'content_timeout', 'prelude_idle_timeout']);
 
 function parseWindow(raw) {
   return Object.prototype.hasOwnProperty.call(WINDOWS, raw) ? raw : '1h';
@@ -292,12 +293,14 @@ export class RelayTelemetry {
     const modelReqs = reqs.filter((r) => r.method === 'POST' && r.path === '/responses');
     const modelsReqs = reqs.filter((r) => r.method === 'GET' && r.path === '/models');
 
-    let completed = 0, firstTry = 0, retried = 0, saved = 0, failed = 0, clientGone = 0;
+    let completed = 0, firstTry = 0, retried = 0, saved = 0, hedgeSaved = 0, failed = 0, clientGone = 0;
+    let clientGoneWaiting = 0, clientGoneStreaming = 0;
+    let hedgeCalls = 0, hedgeSent = 0, hedgeWon = 0;
     let totalAttemptsSum = 0, totalRefusedSum = 0, route429Calls = 0, routeLimitsTotal = 0;
     let routeWaitTotal = 0, timeoutsTotal = 0, savedRetryAfterSec = 0;
     let gzipCount = 0, gzipRawSum = 0, gzipOutSum = 0;
 
-    const ttfoVals = [], totalVals = [], queueVals = [], reqBytesVals = [];
+    const ttfoVals = [], totalVals = [], queueVals = [], reqBytesVals = [], responseBytesVals = [];
     const byAttempt = new Map();
     const byActivity = {};
     const byError = {};
@@ -306,7 +309,11 @@ export class RelayTelemetry {
       const ok = r.response_completed === true && r.outcome === 'completed';
       const gone = r.outcome === 'client_gone_before_completed';
       if (ok) completed++;
-      else if (gone) clientGone++;
+      else if (gone) {
+        clientGone++;
+        if (r.commit_reason) clientGoneStreaming++;
+        else clientGoneWaiting++;
+      }
       else {
         failed++;
         const code = r.error_code || r.outcome || 'unknown';
@@ -315,11 +322,17 @@ export class RelayTelemetry {
 
       const refused = typeof r.refused === 'number' ? r.refused : Math.max(0, (r.attempts || 1) - 1);
       const isRetried = typeof r.retries === 'number' ? r.retries > 0 : (refused > 0 && (r.attempts || 0) > 1);
+      const isHedgeWon = !isRetried && r.won_by_hedge === true;
       if (isRetried) {
         retried++;
         if (ok) {
           saved++;
           if (r.retry_after_s > 0) savedRetryAfterSec += r.retry_after_s * Math.max(1, refused);
+        }
+      } else if (isHedgeWon) {
+        if (ok) {
+          hedgeSaved++;
+          saved++;
         }
       } else if (ok && (r.attempts || 0) >= 1) {
         firstTry++;
@@ -327,6 +340,11 @@ export class RelayTelemetry {
 
       totalAttemptsSum += r.attempts || 0;
       totalRefusedSum += refused;
+      if (r.hedges > 0) {
+        hedgeCalls++;
+        hedgeSent += r.hedges;
+        if (r.won_by_hedge) hedgeWon++;
+      }
       if (r.route_limits > 0) { route429Calls++; routeLimitsTotal += r.route_limits; }
       if (r.route_wait_ms > 0) routeWaitTotal += r.route_wait_ms;
       if (r.timeouts > 0) timeoutsTotal += r.timeouts;
@@ -335,6 +353,7 @@ export class RelayTelemetry {
       if (ok && Number.isFinite(r.total_ms)) totalVals.push(r.total_ms);
       if (Number.isFinite(r.queue_ms)) queueVals.push(r.queue_ms);
       if (Number.isFinite(r.req_bytes)) reqBytesVals.push(r.req_bytes);
+      if (Number.isFinite(r.response_bytes)) responseBytesVals.push(r.response_bytes);
       if (r.gzip_bytes > 0 && r.req_bytes > 0) {
         gzipCount++;
         gzipRawSum += r.req_bytes;
@@ -359,6 +378,7 @@ export class RelayTelemetry {
     let attKnown = 0, attOverload = 0, attOutput = 0, att429 = 0, attTimeout = 0;
     let att1N = 0, att1Ov = 0, att2N = 0, att2Ov = 0;
     const headersVals = [], afterHeadersVals = [], streamVals = [];
+    const byModelMap = new Map();
     for (const a of atts) {
       if (a.result === 'overload') {
         attKnown++; attOverload++;
@@ -370,8 +390,15 @@ export class RelayTelemetry {
         else if (a.attempt === 2) att2N++;
       } else if (a.reason === 'route_rate_limit_exceeded' || a.status === 429) {
         att429++;
-      } else if (a.reason === 'headers_timeout' || a.reason === 'content_timeout') {
+      } else if (TIMEOUT_REASONS.has(a.reason)) {
         attTimeout++;
+      }
+      if ((a.result === 'overload' || a.result === 'output') && a.model) {
+        let gm = byModelMap.get(a.model);
+        if (!gm) { gm = { model: a.model, n: 0, overload: 0, outMs: [] }; byModelMap.set(a.model, gm); }
+        gm.n++;
+        if (a.result === 'overload') gm.overload++;
+        else if (Number.isFinite(a.elapsed_ms)) gm.outMs.push(a.elapsed_ms);
       }
       if (Number.isFinite(a.headers_ms)) headersVals.push(a.headers_ms);
       if (Number.isFinite(a.headers_ms) && Number.isFinite(a.elapsed_ms) && a.elapsed_ms >= a.headers_ms) {
@@ -412,7 +439,7 @@ export class RelayTelemetry {
       if (a.result === 'output') b.output++;
       else if (a.result === 'overload') b.overload++;
       else if (a.reason === 'route_rate_limit_exceeded' || a.status === 429) b.rate429++;
-      else if (a.reason === 'headers_timeout' || a.reason === 'content_timeout') b.timeout++;
+      else if (TIMEOUT_REASONS.has(a.reason)) b.timeout++;
       else b.other++;
     }
     if (!atts.length && modelReqs.length) {
@@ -461,6 +488,23 @@ export class RelayTelemetry {
     const nonCancelled = completed + failed;
     const rt = this.getRuntimeState();
     const cfg = this.controls?.getConfig ? this.controls.getConfig() : this.config;
+    const recentRequests = reqs.slice(-120).reverse();
+    const recentReqIds = new Set(recentRequests.map((r) => r.request_id).filter(Boolean));
+    const recentAttTail = atts.slice(-120);
+    const tailSet = new Set(recentAttTail);
+    const extraAtts = atts.filter((a) => a.request_id && recentReqIds.has(a.request_id) && !tailSet.has(a));
+    const recentAttempts = [...extraAtts, ...recentAttTail].reverse();
+
+    const byModel = [...byModelMap.values()]
+      .sort((a, b) => b.n - a.n)
+      .slice(0, 5)
+      .map((g) => ({
+        model: g.model,
+        n: g.n,
+        overload: g.overload,
+        overloadPct: Math.round((1000 * g.overload) / g.n) / 10,
+        outP50: pct(g.outMs, 0.5),
+      }));
 
     return {
       now,
@@ -480,8 +524,13 @@ export class RelayTelemetry {
         firstTry,
         retried,
         saved,
+        hedgeSaved,
         failed,
         clientGone,
+        clientGoneWaiting,
+        clientGoneStreaming,
+        hedges: { calls: hedgeCalls, sent: hedgeSent, won: hedgeWon },
+        byModel,
         successRate: nonCancelled ? Math.round((1000 * completed) / nonCancelled) / 10 : null,
         firstTryRate: modelReqs.length ? Math.round((1000 * firstTry) / modelReqs.length) / 10 : null,
         attemptsPerCall: modelReqs.length ? Math.round((100 * totalAttemptsSum) / modelReqs.length) / 100 : null,
@@ -504,6 +553,7 @@ export class RelayTelemetry {
         streamMs: { p50: pct(streamVals, 0.5), p90: pct(streamVals, 0.9), max: pct(streamVals, 1) },
         queueMs: { p50: pct(queueVals, 0.5), p90: pct(queueVals, 0.9), max: pct(queueVals, 1) },
         reqBytes: { p50: pct(reqBytesVals, 0.5), p90: pct(reqBytesVals, 0.9), max: pct(reqBytesVals, 1) },
+        responseBytes: { p50: pct(responseBytesVals, 0.5), p90: pct(responseBytesVals, 0.9), max: pct(responseBytesVals, 1) },
         gzip: gzipCount ? { count: gzipCount, ratio: Math.round((1000 * gzipOutSum) / gzipRawSum) / 10 } : null,
         models: { total: modelsReqs.length, hit: modelsHit, miss: modelsMiss, bypass: modelsBypass, reasons: cacheReasons },
         errors: byError,
@@ -511,8 +561,8 @@ export class RelayTelemetry {
       },
       series,
       attemptBreakdown,
-      recentRequests: reqs.slice(-120).reverse(),
-      recentAttempts: atts.slice(-120).reverse(),
+      recentRequests,
+      recentAttempts,
       recentLogs: this.logs.slice(-120),
     };
   }
@@ -715,11 +765,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .topbar-inner {
     max-width: var(--page-width);
     margin: 0 auto;
-    padding: 10px 20px;
+    padding: 8px 20px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 8px 12px;
     flex-wrap: wrap;
   }
   .brand { display: flex; align-items: center; gap: 10px; }
@@ -751,7 +801,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .live-pill.live .dot, .radar-dot { animation: none !important; }
   }
 
-  .controls { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .controls > button { padding: 5px 8px; }
   .seg {
     display: inline-flex; background: var(--bg);
     border: 1px solid var(--border); border-radius: var(--radius-sm);
@@ -778,20 +829,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   .config-strip {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px 6px;
     flex-wrap: wrap;
-    min-height: 28px;
-    font-size: 11.5px;
+    min-height: 24px;
+    font-size: 11px;
     color: var(--text-sec);
   }
   .cfg-chip {
     display: inline-flex; align-items: center; gap: 5px;
-    padding: 3px 8px; background: var(--card);
+    padding: 2px 7px; background: var(--card);
     border: 1px solid var(--border); border-radius: 6px;
     max-width: 100%;
   }
   .cfg-chip strong { color: var(--text); font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
-  .cfg-chip.saved { border-color: rgba(56, 189, 248, 0.4); color: var(--sky); }
+  .cfg-chip.saved { border-color: rgba(56, 189, 248, 0.4); color: var(--sky); cursor: pointer; }
+  .cfg-chip.saved:hover { background: var(--sky-soft); }
 
   /* Alert Banner */
   .alert-banner {
@@ -1458,6 +1510,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <div class="sub-title" data-i18n="activityType">First Activity Type</div>
         <div id="activityPills" class="pill-row"></div>
       </div>
+      <div id="modelAnalytics" class="sub-section hidden">
+        <div class="sub-title" data-i18n="modelsHedges">Models &amp; Spare Copies</div>
+        <div id="modelPills" class="pill-row"></div>
+      </div>
     </div>
   </section>
 
@@ -1495,7 +1551,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <col style="width:7%">
           <col style="width:10.5%">
           <col style="width:7%">
-          <col style="width:7%">
+          <col style="width:6.5%">
+          <col style="width:6.5%">
           <col style="width:auto">
         </colgroup>
         <thead>
@@ -1509,7 +1566,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <th class="right">Queue</th>
             <th class="right">First Out</th>
             <th class="right">Total</th>
-            <th class="right">Payload</th>
+            <th class="right" data-i18n="requestSize">Request</th>
+            <th class="right" data-i18n="responseSize">Response</th>
             <th>Details</th>
           </tr>
         </thead>
@@ -1600,6 +1658,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <label for="cfgHedgeBefore">Spare Copy After Silence (ms) <span>0..60000</span></label>
           <input id="cfgHedgeBefore" type="number" min="0" max="60000" step="100">
         </div>
+        <div id="cfgHedgeHint" class="field full dim" style="display:none;font-size:11px;color:var(--amber);"></div>
         <div class="field">
           <label for="cfgMaxRpm">Max RPM (0 = off) <span>0..10000</span></label>
           <input id="cfgMaxRpm" type="number" min="0" max="10000">
@@ -1754,6 +1813,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     selectedParallel: 1,
     language: localStorage.getItem('relay_ui_language') || (navigator.language && navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en'),
     settingsDirty: false,
+    proxyCooldownUntil: 0,
     keys: {},
   };
 
@@ -1772,7 +1832,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       on:'on', off:'off', suppressed:'suppressed', forwarded:'fwd', perCall:'/call', hit:'hit',
       noRequests:'No matching requests in this window.', noAttemptsInWindow:'No matching attempts in this window.',
       noActivity:'No activity data yet.', hideTable:'Hide data table', cap:'cap',
-      brand:'Codex Retry Relay', timeWindow:'Time window', settingsTitle:'Configure relay parameters (S)', restartTitle:'Restart relay process', pauseTitle:'Pause / Resume live updates (P)', jsonTitle:'Download current telemetry JSON', reportTitle:'Download incident report', settings:'Settings', restart:'Restart', pause:'Pause', resume:'Resume', json:'JSON', report:'Report', light:'Light', dark:'Dark', capacity:'Live Capacity & Queue', activeRequests:'Active In-Flight Requests', noActive:'No active model requests — listening on localhost', queueDepth:'Queue Depth', retryTokens:'Retry Tokens', inflight:'In-Flight Turns', modelsCache:'Models Cache', successRate:'Success Rate', overloadRate:'Overload Rate', firstOutput:'First Output (p50)', recovered:'Recovered by Relay', limits:'429s & Timeouts', modelsBody:'Models Endpoint & Body', timeline:'Throughput & Overload Timeline', output:'Output', overload:'Overload', errors429:'Errors / 429', overloadPct:'Overload %', showTable:'Show data table', latencyAttempts:'Latency Profile & Attempts', modelRequests:'Model Requests', attempts:'Attempts', liveLog:'Live Log', all:'All', retried:'Retried', modelsGet:'GET /models', searchPlaceholder:'Filter ID, model, error... (/)', relaySettings:'Relay Settings', savedTo:'Saved to', appliesLive:'Applies live or with restart', trafficConcurrency:'Traffic & Concurrency', routingProxy:'Routing & Proxy', timeoutsBudget:'Timeouts & Retry Budget', experiments:'Experiments & Behavior', unsaved:'Unsaved changes', resetDefaults:'Reset Defaults', applyLive:'Apply Live', saveRestart:'Save & Restart', healthy:'Relay healthy', recoveredStatus:'Relay recovered requests after retries', degraded:'Upstream service is degraded', failedStatus:'Requests are failing', noData:'Waiting for telemetry', retryAfter:'server retry-after', chosenPause:'chosen pause', attemptsWord:'attempts', request:'Request', attemptTimeline:'Attempt timeline', telemetry:'Request telemetry', copyJson:'Copy JSON', copied:'Copied', upstream:'upstream', selected:'selected', forbidden:'Forbidden', edge:'edge', noAttempts:'No attempt records for this request', error:'error', errorsWord:'errors', savedByRelay:'recovered by relay', serverHint:'Server hint', modelEndpointCache:'Models endpoint cache', cacheDenied:'server forbids caching', cacheAvailable:'cache available', estimated:'estimated', queue:'Queue', headers:'HTTP headers', decision:'Server decision', stream:'Stream output', showDetails:'Show details', hideDetails:'Hide details', direct:'direct', customConfig:'custom config', healthyWindow:'in selected window', reportGenerated:'Incident report downloaded', language:'Switch language'
+      brand:'Codex Retry Relay', timeWindow:'Time window', settingsTitle:'Configure relay parameters (S)', restartTitle:'Restart relay process', pauseTitle:'Pause / Resume live updates (P)', jsonTitle:'Download current telemetry JSON', reportTitle:'Download incident report', settings:'Settings', restart:'Restart', pause:'Pause', resume:'Resume', json:'JSON', report:'Report', light:'Light', dark:'Dark', capacity:'Live Capacity & Queue', activeRequests:'Active In-Flight Requests', noActive:'No active model requests — listening on localhost', queueDepth:'Queue Depth', retryTokens:'Retry Tokens', inflight:'In-Flight Turns', modelsCache:'Models Cache', successRate:'Success Rate', overloadRate:'Overload Rate', firstOutput:'First Output (p50)', recovered:'Recovered by Relay', limits:'429s & Timeouts', modelsBody:'Models Endpoint & Body', requestSize:'Request', responseSize:'Response', timeline:'Throughput & Overload Timeline', output:'Output', overload:'Overload', errors429:'Errors / 429', overloadPct:'Overload %', showTable:'Show data table', latencyAttempts:'Latency Profile & Attempts', modelRequests:'Model Requests', attempts:'Attempts', liveLog:'Live Log', all:'All', retried:'Retried', modelsGet:'GET /models', searchPlaceholder:'Filter ID, model, error... (/)', relaySettings:'Relay Settings', savedTo:'Saved to', appliesLive:'Applies live or with restart', trafficConcurrency:'Traffic & Concurrency', routingProxy:'Routing & Proxy', timeoutsBudget:'Timeouts & Retry Budget', experiments:'Experiments & Behavior', unsaved:'Unsaved changes', resetDefaults:'Reset Defaults', applyLive:'Apply Live', saveRestart:'Save & Restart', healthy:'Relay healthy', recoveredStatus:'Relay recovered requests after retries', degraded:'Upstream service is degraded', failedStatus:'Requests are failing', noData:'Waiting for telemetry', retryAfter:'server retry-after', chosenPause:'chosen pause', attemptsWord:'attempts', request:'Request', attemptTimeline:'Attempt timeline', telemetry:'Request telemetry', copyJson:'Copy JSON', copied:'Copied', upstream:'upstream', selected:'selected', forbidden:'Forbidden', edge:'edge', noAttempts:'No attempt records for this request', error:'error', errorsWord:'errors', savedByRelay:'recovered by relay', serverHint:'Server hint', modelEndpointCache:'Models endpoint cache', cacheDenied:'server forbids caching', cacheAvailable:'cache available', estimated:'estimated', queue:'Queue', headers:'HTTP headers', decision:'Server decision', stream:'Stream output', showDetails:'Show details', hideDetails:'Hide details', direct:'direct', customConfig:'custom config', healthyWindow:'in selected window', reportGenerated:'Incident report downloaded', language:'Switch language', remaining:'remaining', preludeIdleChip:'Prelude idle', hedgeChip:'Spare copy', rotateChip:'Rotate', hedgeBeforeIgnoredHint:'Spare Copy After Silence is ignored while Parallel > 1 or Spare Copy RPM = 0.', toastSaved:'Settings applied live & saved to relay.config.json', toastReset:'Reset to CLI / supervisor defaults', toastResetErr:'Reset failed', toastRestarting:'Restarting relay (PID {pid})… waiting for respawn', toastRestarted:'Relay restarted cleanly (PID {old} → {pid})', toastRestartErr:'Restart failed: ', saveFailed:'Failed to save settings', modelsHedges:'Models & Spare Copies', waitingShort:'before output', streamingShort:'during stream', hedgeWonShort:'spare won'
     },
     ru: {
       autoScale:'авто', unlimited:'без лимита', other:'Прочее',
@@ -1788,7 +1848,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       on:'вкл.', off:'выкл.', suppressed:'скрыт', forwarded:'передан', perCall:' на вызов', hit:'из кэша',
       noRequests:'Нет подходящих запросов за выбранный период.', noAttemptsInWindow:'Нет подходящих попыток за выбранный период.',
       noActivity:'Данных о событиях пока нет.', hideTable:'Скрыть таблицу данных', cap:'лимит',
-      brand:'Codex Retry Relay', timeWindow:'Период', settingsTitle:'Настроить параметры Relay (S)', restartTitle:'Перезапустить Relay', pauseTitle:'Пауза и продолжение обновлений (P)', jsonTitle:'Скачать текущую телеметрию JSON', reportTitle:'Скачать отчёт об инциденте', settings:'Настройки', restart:'Перезапуск', pause:'Пауза', resume:'Продолжить', json:'JSON', report:'Отчёт', light:'Светлая', dark:'Тёмная', capacity:'Текущая нагрузка и очередь', activeRequests:'Активные запросы', noActive:'Активных запросов нет — Relay слушает localhost', queueDepth:'Очередь', retryTokens:'Токены повторов', inflight:'Активные вызовы', modelsCache:'Кэш моделей', successRate:'Успешные вызовы', overloadRate:'Перегрузка upstream', firstOutput:'Первый вывод (p50)', recovered:'Восстановлено Relay', limits:'429 и тайм-ауты', modelsBody:'Метод /models и тело', timeline:'Поток запросов и перегрузка', output:'Вывод', overload:'Перегрузка', errors429:'Ошибки / 429', overloadPct:'Перегрузка %', showTable:'Показать таблицу данных', latencyAttempts:'Задержки и попытки', modelRequests:'Вызовы моделей', attempts:'Попытки', liveLog:'Живой журнал', all:'Все', retried:'С повторами', modelsGet:'GET /models', searchPlaceholder:'Фильтр ID, модели, ошибки... (/)', relaySettings:'Настройки Relay', savedTo:'Сохранено в', appliesLive:'Применяется сразу или после перезапуска', trafficConcurrency:'Трафик и параллельность', routingProxy:'Маршрутизация и прокси', timeoutsBudget:'Тайм-ауты и бюджет повторов', experiments:'Эксперименты и поведение', unsaved:'Есть несохранённые изменения', resetDefaults:'Сбросить настройки', applyLive:'Применить сразу', saveRestart:'Сохранить и перезапустить', healthy:'Relay работает стабильно', recoveredStatus:'Relay восстановил запросы после повторных попыток', degraded:'Upstream работает нестабильно', failedStatus:'Есть завершившиеся ошибкой вызовы', noData:'Ожидание телеметрии', retryAfter:'рекомендация сервера', chosenPause:'выбранная пауза', attemptsWord:'попыток', request:'Запрос', attemptTimeline:'Хронология попыток', telemetry:'Телеметрия запроса', copyJson:'Копировать JSON', copied:'Скопировано', upstream:'upstream', selected:'выбрано', forbidden:'Доступ запрещён', edge:'узел', noAttempts:'Для этого запроса нет записей попыток', error:'ошибка', errorsWord:'ошибок', savedByRelay:'восстановлено Relay', serverHint:'Подсказка сервера', modelEndpointCache:'Кэш метода /models', cacheDenied:'сервер запретил кэширование', cacheAvailable:'кэш доступен', estimated:'оценка', queue:'Очередь', headers:'HTTP-заголовки', decision:'Решение сервера', stream:'Вывод потока', showDetails:'Показать детали', hideDetails:'Скрыть детали', direct:'напрямую', customConfig:'свои настройки', healthyWindow:'в выбранном периоде', reportGenerated:'Отчёт об инциденте скачан', language:'Сменить язык'
+      brand:'Codex Retry Relay', timeWindow:'Период', settingsTitle:'Настроить параметры Relay (S)', restartTitle:'Перезапустить Relay', pauseTitle:'Пауза и продолжение обновлений (P)', jsonTitle:'Скачать текущую телеметрию JSON', reportTitle:'Скачать отчёт об инциденте', settings:'Настройки', restart:'Перезапуск', pause:'Пауза', resume:'Продолжить', json:'JSON', report:'Отчёт', light:'Светлая', dark:'Тёмная', capacity:'Текущая нагрузка и очередь', activeRequests:'Активные запросы', noActive:'Активных запросов нет — Relay слушает localhost', queueDepth:'Очередь', retryTokens:'Токены повторов', inflight:'Активные вызовы', modelsCache:'Кэш моделей', successRate:'Успешные вызовы', overloadRate:'Перегрузка upstream', firstOutput:'Первый вывод (p50)', recovered:'Восстановлено Relay', limits:'429 и тайм-ауты', modelsBody:'Метод /models и тело', requestSize:'Запрос', responseSize:'Ответ', timeline:'Поток запросов и перегрузка', output:'Вывод', overload:'Перегрузка', errors429:'Ошибки / 429', overloadPct:'Перегрузка %', showTable:'Показать таблицу данных', latencyAttempts:'Задержки и попытки', modelRequests:'Вызовы моделей', attempts:'Попытки', liveLog:'Живой журнал', all:'Все', retried:'С повторами', modelsGet:'GET /models', searchPlaceholder:'Фильтр ID, модели, ошибки... (/)', relaySettings:'Настройки Relay', savedTo:'Сохранено в', appliesLive:'Применяется сразу или после перезапуска', trafficConcurrency:'Трафик и параллельность', routingProxy:'Маршрутизация и прокси', timeoutsBudget:'Тайм-ауты и бюджет повторов', experiments:'Эксперименты и поведение', unsaved:'Есть несохранённые изменения', resetDefaults:'Сбросить настройки', applyLive:'Применить сразу', saveRestart:'Сохранить и перезапустить', healthy:'Relay работает стабильно', recoveredStatus:'Relay восстановил запросы после повторных попыток', degraded:'Upstream работает нестабильно', failedStatus:'Есть завершившиеся ошибкой вызовы', noData:'Ожидание телеметрии', retryAfter:'рекомендация сервера', chosenPause:'выбранная пауза', attemptsWord:'попыток', request:'Запрос', attemptTimeline:'Хронология попыток', telemetry:'Телеметрия запроса', copyJson:'Копировать JSON', copied:'Скопировано', upstream:'upstream', selected:'выбрано', forbidden:'Доступ запрещён', edge:'узел', noAttempts:'Для этого запроса нет записей попыток', error:'ошибка', errorsWord:'ошибок', savedByRelay:'восстановлено Relay', serverHint:'Подсказка сервера', modelEndpointCache:'Кэш метода /models', cacheDenied:'сервер запретил кэширование', cacheAvailable:'кэш доступен', estimated:'оценка', queue:'Очередь', headers:'Заголовки', decision:'Решение', stream:'Вывод потока', showDetails:'Показать детали', hideDetails:'Скрыть детали', direct:'напрямую', customConfig:'свои настройки', healthyWindow:'в выбранном периоде', reportGenerated:'Отчёт об инциденте скачан', language:'Сменить язык', remaining:'осталось', preludeIdleChip:'Простой до вывода', hedgeChip:'Резерв', rotateChip:'Ротация', hedgeBeforeIgnoredHint:'Резервная копия после тишины игнорируется при Параллельно > 1 или RPM резервной копии = 0.', toastSaved:'Настройки применены и сохранены в relay.config.json', toastReset:'Сброшено к настройкам запуска', toastResetErr:'Не удалось сбросить настройки', toastRestarting:'Перезапуск Relay (PID {pid})… ожидание запуска', toastRestarted:'Relay перезапущен (PID {old} → {pid})', toastRestartErr:'Ошибка перезапуска: ', saveFailed:'Не удалось сохранить настройки', modelsHedges:'Модели и резервные копии', waitingShort:'до вывода', streamingShort:'в потоке', hedgeWonShort:'резерв'
     }
   };
   const t = (key) => (I18N[state.language] && I18N[state.language][key]) || I18N.en[key] || key;
@@ -1799,9 +1859,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     document.querySelectorAll('[data-i18n]').forEach((el) => { const key = el.dataset.i18n; if (I18N[state.language][key]) el.textContent = I18N[state.language][key]; });
     document.querySelectorAll('[data-i18n-title]').forEach((el) => { const key = el.dataset.i18nTitle; if (I18N[state.language][key]) el.title = I18N[state.language][key]; });
     document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => { const key = el.dataset.i18nPlaceholder; if (I18N[state.language][key]) el.placeholder = I18N[state.language][key]; });
-    document.querySelector('[data-i18n-aria]')?.setAttribute('aria-label', t(document.querySelector('[data-i18n-aria]').dataset.i18nAria));
+    document.querySelectorAll('[data-i18n-aria]').forEach((el) => { el.setAttribute('aria-label', t(el.dataset.i18nAria)); });
     const staticLabels = {
-      'Parallel Attempts':['Параллельные попытки','Parallel Attempts'], 'Hedge Delay (ms)':['Задержка резервной копии (мс)','Hedge Delay (ms)'], 'Spare Copy RPM (0 = off)':['RPM резервной копии (0 = выкл.)','Spare Copy RPM (0 = off)'], 'Spare Copy After Refusals':['Резервная копия после отказов','Spare Copy After Refusals'], 'Max RPM (0 = off)':['Макс. RPM (0 = выкл.)','Max RPM (0 = off)'], 'Retry Burst':['Запас повторов','Retry Burst'], 'Upstream Proxy URL':['URL прокси upstream','Upstream Proxy URL'], 'empty = direct':['пусто = напрямую','empty = direct'], 'Direct (no proxy)':['Напрямую (без прокси)','Direct (no proxy)'], 'Headers Timeout (s)':['Тайм-аут заголовков (с)','Headers Timeout (s)'], 'Attempt Timeout (s)':['Тайм-аут попытки (с)','Attempt Timeout (s)'], 'Total Hold (s)':['Общий бюджет ожидания (с)','Total Hold (s)'], 'Max Attempts':['Максимум попыток','Max Attempts'], 'Stream Idle (s)':['Простой потока (с)','Stream Idle (s)'], 'Models Cache TTL (s)':['TTL кэша моделей (с)','Models Cache TTL (s)'], 'Gzip Compress POST':['Сжатие POST gzip','Gzip Compress POST'], 'Compress /responses bodies ≥ 64 KB':['Сжимать тела /responses от 64 КБ','Compress /responses bodies ≥ 64 KB'], 'Suppress x-models-etag':['Скрывать x-models-etag','Suppress x-models-etag'], 'Reduce automatic /models refresh polls':['Уменьшить автообновление /models','Reduce automatic /models refresh polls'], 'Respect Retry-After':['Учитывать Retry-After','Respect Retry-After'], 'Honor upstream overload wait hints':['Учитывать подсказки ожидания upstream','Honor upstream overload wait hints'], 'Model Rotation':['Ротация моделей','Model Rotation'], 'Fallback to alternate models after failures':['Переходить на другие модели после отказов','Fallback to alternate models after failures'], 'Rotate Every N Failures':['Ротация после N отказов','Rotate Every N Failures'], 'Time':['Время','Time'], 'ID':['ID','ID'], 'Endpoint':['Метод','Endpoint'], 'Model':['Модель','Model'], 'Status':['Статус','Status'], 'Attempts':['Попытки','Attempts'], 'Queue':['Очередь','Queue'], 'First Out':['Первый вывод','First Out'], 'Total':['Всего','Total'], 'Payload':['Тело','Payload'], 'Details':['Детали','Details'], 'Seq':['№','Seq'], 'Req ID':['ID запроса','Req ID'], 'Result':['Результат','Result'], 'HTTP':['HTTP','HTTP'], 'Headers':['Заголовки','Headers'], 'Decision':['Решение','Decision'], 'Elapsed':['Время','Elapsed'], 'Pending':['Ожидание','Pending'], 'Reason':['Причина','Reason'], 'Auto-scroll':['Автопрокрутка','Auto-scroll']
+      'Parallel Attempts':['Параллельные попытки','Parallel Attempts'], 'Hedge Delay (ms)':['Задержка резервной копии (мс)','Hedge Delay (ms)'], 'Spare Copy RPM (0 = off)':['RPM резервной копии (0 = выкл.)','Spare Copy RPM (0 = off)'], 'Spare Copy After Refusals':['Резервная копия после отказов','Spare Copy After Refusals'], 'Spare Copy After Silence (ms)':['Резервная копия после тишины (мс)','Spare Copy After Silence (ms)'], 'Max RPM (0 = off)':['Макс. RPM (0 = выкл.)','Max RPM (0 = off)'], 'Retry Burst':['Запас повторов','Retry Burst'], 'Upstream Proxy URL':['URL прокси upstream','Upstream Proxy URL'], 'empty = direct':['пусто = напрямую','empty = direct'], 'Direct (no proxy)':['Напрямую (без прокси)','Direct (no proxy)'], 'Headers Timeout (s)':['Тайм-аут заголовков (с)','Headers Timeout (s)'], 'Attempt Timeout (s)':['Тайм-аут попытки (с)','Attempt Timeout (s)'], 'Total Hold (s)':['Общий бюджет ожидания (с)','Total Hold (s)'], 'Max Attempts':['Максимум попыток','Max Attempts'], 'Stream Idle (s)':['Простой потока (с)','Stream Idle (s)'], 'Prelude Idle (s)':['Простой до вывода (с)','Prelude Idle (s)'], 'Models Cache TTL (s)':['TTL кэша моделей (с)','Models Cache TTL (s)'], 'Gzip Compress POST':['Сжатие POST gzip','Gzip Compress POST'], 'Compress /responses bodies ≥ 64 KB':['Сжимать тела /responses от 64 КБ','Compress /responses bodies ≥ 64 KB'], 'Suppress x-models-etag':['Скрывать x-models-etag','Suppress x-models-etag'], 'Reduce automatic /models refresh polls':['Уменьшить автообновление /models','Reduce automatic /models refresh polls'], 'Respect Retry-After':['Учитывать Retry-After','Respect Retry-After'], 'Honor upstream overload wait hints':['Учитывать подсказки ожидания upstream','Honor upstream overload wait hints'], 'Model Rotation':['Ротация моделей','Model Rotation'], 'Fallback to alternate models after failures':['Переходить на другие модели после отказов','Fallback to alternate models after failures'], 'Rotate Every N Failures':['Ротация после N отказов','Rotate Every N Failures'], 'Time':['Время','Time'], 'ID':['ID','ID'], 'Endpoint':['Метод','Endpoint'], 'Model':['Модель','Model'], 'Status':['Статус','Status'], 'Attempts':['Попытки','Attempts'], 'Queue':['Очередь','Queue'], 'First Out':['Первый вывод','First Out'], 'Total':['Всего','Total'], 'Payload':['Тело','Payload'], 'Request':['Запрос','Request'], 'Response':['Ответ','Response'], 'Details':['Детали','Details'], 'Seq':['№','Seq'], 'Req ID':['ID запроса','Req ID'], 'Result':['Результат','Result'], 'HTTP':['HTTP','HTTP'], 'Headers':['Заголовки','Headers'], 'Decision':['Решение','Decision'], 'Elapsed':['Время','Elapsed'], 'Pending':['Ожидание','Pending'], 'Reason':['Причина','Reason'], 'Auto-scroll':['Автопрокрутка','Auto-scroll']
     };
     const target = state.language === 'ru' ? 0 : 1;
     const source = state.language === 'ru' ? 1 : 0;
@@ -1825,6 +1885,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     if (!state.snap) $('updatedAt').textContent = t('waiting');
     const theme = document.documentElement.getAttribute('data-theme') || 'dark';
     $('themeText').textContent = theme === 'dark' ? t('light') : t('dark');
+    if (typeof syncSpareCopyFields === 'function') syncSpareCopyFields();
     if (state.snap) { state.keys = {}; renderAll(); }
   }
 
@@ -1873,14 +1934,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (state.restartingFromPid && snap.config.pid !== state.restartingFromPid) {
           const oldPid = state.restartingFromPid;
           state.restartingFromPid = null;
-          showToast('Relay restarted cleanly (PID ' + oldPid + ' → ' + snap.config.pid + ')', 'ok', 4200);
+          showToast(t('toastRestarted').replace('{old}', oldPid).replace('{pid}', snap.config.pid), 'ok', 4200);
         }
         state.clockOffset = snap.now - Date.now();
         state.snap = snap;
-        if (Array.isArray(snap.recentLogs) && !state.logs.length) state.logs = snap.recentLogs;
-        else if (Array.isArray(snap.recentLogs) && snap.recentLogs.length) {
-          const lastTs = state.logs.length ? state.logs[state.logs.length - 1].ts : 0;
-          if (snap.recentLogs[snap.recentLogs.length - 1].ts > lastTs) state.logs = snap.recentLogs;
+        if (Array.isArray(snap.recentLogs) && snap.recentLogs.length) {
+          if (!state.logs.length) {
+            state.logs = snap.recentLogs.slice();
+          } else {
+            const last = state.logs[state.logs.length - 1];
+            const fresh = snap.recentLogs.filter((l) => l.ts > last.ts || (l.ts === last.ts && !state.logs.some((e) => e.ts === l.ts && e.line === l.line)));
+            if (fresh.length) {
+              state.logs.push(...fresh);
+              if (state.logs.length > 300) state.logs = state.logs.slice(-300);
+            }
+          }
         }
         setConnStatus('live', 'LIVE');
         renderAll();
@@ -1996,15 +2064,31 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   });
 
   // Settings Drawer
+  function syncSpareCopyFields() {
+    const blocked = state.selectedParallel > 1;
+    const rpmOff = Number($('cfgHedgeRpm').value) <= 0;
+    const beforeVal = Number($('cfgHedgeBefore').value);
+    $('cfgHedgeRpm').disabled = blocked;
+    $('cfgHedgeAfter').disabled = blocked;
+    $('cfgHedgeBefore').disabled = blocked || rpmOff;
+    const hint = $('cfgHedgeHint');
+    if (hint) {
+      const ignored = beforeVal > 0 && (blocked || rpmOff);
+      hint.textContent = ignored ? t('hedgeBeforeIgnoredHint') : '';
+      hint.style.display = ignored ? 'block' : 'none';
+    }
+  }
   function setParallelUi(n, mark = true) {
     state.selectedParallel = n;
     document.querySelectorAll('[data-par]').forEach((b) => b.classList.toggle('active', Number(b.dataset.par) === n));
-    $('cfgHedgeRpm').disabled = $('cfgHedgeAfter').disabled = $('cfgHedgeBefore').disabled = n > 1;
+    syncSpareCopyFields();
     if (mark) markSettingsDirty();
   }
   document.querySelectorAll('[data-par]').forEach((b) => {
     b.addEventListener('click', () => setParallelUi(Number(b.dataset.par)));
   });
+  $('cfgHedgeRpm').addEventListener('input', syncSpareCopyFields);
+  $('cfgHedgeBefore').addEventListener('input', syncSpareCopyFields);
 
   function markSettingsDirty() {
     state.settingsDirty = true;
@@ -2017,11 +2101,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   function populateSettingsForm(cfg) {
     if (!cfg) return;
-    setParallelUi(cfg.parallel || 1, false);
     $('cfgHedgeDelay').value = cfg.hedgeDelay ?? 0;
     $('cfgHedgeRpm').value = cfg.hedgeRpm ?? 0;
     $('cfgHedgeAfter').value = cfg.hedgeAfter ?? 1;
     $('cfgHedgeBefore').value = cfg.hedgeBefore ?? 0;
+    setParallelUi(cfg.parallel || 1, false);
     $('cfgMaxRpm').value = cfg.maxRpm ?? 19;
     $('cfgRetryBurst').value = cfg.retryBurst ?? 30;
     $('cfgHeadersTimeout').value = cfg.headersTimeout ?? 15;
@@ -2052,26 +2136,30 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   $('qProxyLocal').addEventListener('click', () => { $('cfgProxy').value = 'http://127.0.0.1:8080'; state.proxyDirty = true; markSettingsDirty(); });
 
   function readSettingsPayload() {
+    const numField = (id) => {
+      const raw = $(id).value.trim();
+      return raw === '' ? null : Number(raw);
+    };
     return {
       parallel: state.selectedParallel,
-      hedgeDelay: Number($('cfgHedgeDelay').value),
-      hedgeRpm: Number($('cfgHedgeRpm').value),
-      hedgeAfter: Number($('cfgHedgeAfter').value),
-      hedgeBefore: Number($('cfgHedgeBefore').value),
-      maxRpm: Number($('cfgMaxRpm').value),
-      retryBurst: Number($('cfgRetryBurst').value),
-      headersTimeout: Number($('cfgHeadersTimeout').value),
-      attemptTimeout: Number($('cfgAttemptTimeout').value),
-      hold: Number($('cfgHold').value),
-      max: Number($('cfgMax').value),
-      idle: Number($('cfgIdle').value),
-      preludeIdle: Number($('cfgPreludeIdle').value),
-      modelsTtl: Number($('cfgModelsTtl').value),
+      hedgeDelay: numField('cfgHedgeDelay'),
+      hedgeRpm: numField('cfgHedgeRpm'),
+      hedgeAfter: numField('cfgHedgeAfter'),
+      hedgeBefore: numField('cfgHedgeBefore'),
+      maxRpm: numField('cfgMaxRpm'),
+      retryBurst: numField('cfgRetryBurst'),
+      headersTimeout: numField('cfgHeadersTimeout'),
+      attemptTimeout: numField('cfgAttemptTimeout'),
+      hold: numField('cfgHold'),
+      max: numField('cfgMax'),
+      idle: numField('cfgIdle'),
+      preludeIdle: numField('cfgPreludeIdle'),
+      modelsTtl: numField('cfgModelsTtl'),
       gzipPost: $('cfgGzipPost').checked,
       suppressModelsEtag: $('cfgSuppressEtag').checked,
       respectRetryAfter: $('cfgRespectAfter').checked,
       rotate: $('cfgRotate').checked,
-      rotateEvery: Number($('cfgRotateEvery').value),
+      rotateEvery: numField('cfgRotateEvery'),
       proxy: state.proxyDirty ? $('cfgProxy').value.trim() : '__KEEP__',
     };
   }
@@ -2143,7 +2231,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const payload = readSettingsPayload();
     const { data } = await postUi('/_relay/config', payload);
     if (!data.ok) {
-      $('cfgError').textContent = (data.errors || ['Failed to save settings']).join('; ');
+      $('cfgError').textContent = (data.errors || [t('saveFailed')]).join('; ');
       $('cfgError').classList.add('show');
       return;
     }
@@ -2154,7 +2242,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     } else {
       closeModals();
       clearSettingsDirty();
-      showToast('Settings applied live & saved to relay.config.json', 'ok');
+      showToast(t('toastSaved'), 'ok');
     }
   }
 
@@ -2162,12 +2250,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const oldPid = state.snap?.config?.pid;
     state.restartingFromPid = oldPid || -1;
     setConnStatus('offline', 'RESTARTING');
-    showToast('Restarting relay (PID ' + (oldPid || '?') + ')… waiting for respawn', 'warn', 6000);
+    showToast(t('toastRestarting').replace('{pid}', oldPid || '?'), 'warn', 6000);
     try {
       const { data } = await postUi('/_relay/restart', {});
       if (!data.ok) {
         state.restartingFromPid = null;
-        showToast('Restart failed: ' + (data.errors || ['error']).join('; '), 'err');
+        showToast(t('toastRestartErr') + (data.errors || ['error']).join('; '), 'err');
         return;
       }
     } catch {}
@@ -2181,9 +2269,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const { data } = await postUi('/_relay/config/reset', {});
     if (data.ok) {
       populateSettingsForm(data.config);
-      showToast('Reset to CLI / supervisor defaults', 'ok');
+      showToast(t('toastReset'), 'ok');
     } else {
-      showToast('Reset failed', 'err');
+      showToast(t('toastResetErr'), 'err');
     }
   });
   $('confirmRestartBtn').addEventListener('click', async () => {
@@ -2261,8 +2349,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (s) el.textContent = fmtMs(Math.max(0, now - s));
       });
     }
+    const proxyCdEnd = state.proxyCooldownUntil || 0;
     const cdEnd = state.snap.runtime.routeUntil || 0;
-    if (cdEnd > now) $('alertRight').textContent = ((cdEnd - now) / 1000).toFixed(1) + 's remaining';
+    if (proxyCdEnd > now) $('alertRight').textContent = ((proxyCdEnd - now) / 1000).toFixed(1) + 's ' + t('remaining');
+    else if (cdEnd > now) $('alertRight').textContent = ((cdEnd - now) / 1000).toFixed(1) + 's ' + t('remaining');
   }, 200);
 
   function renderAll() {
@@ -2281,37 +2371,49 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   function renderConfig(s) {
     const c = s.config;
     const upStr = fmtDur(Math.floor(s.runtime.uptimeMs / 1000));
-    const key = [c.pid, c.port, c.proxy, c.parallel, c.maxRpm, c.headersTimeout, c.attemptTimeout, c.hold, c.gzipPost, c.suppressModelsEtag, c.modelsTtl, c.hasSavedConfig, upStr].join('|');
+    const key = [c.pid, c.port, c.proxy, c.parallel, c.maxRpm, c.headersTimeout, c.attemptTimeout, c.preludeIdle, c.hold, c.hedgeRpm, c.hedgeAfter, c.hedgeBefore, c.rotate, c.rotateEvery, c.gzipPost, c.suppressModelsEtag, c.modelsTtl, c.hasSavedConfig, upStr].join('|');
     if (state.keys.cfg === key) return;
     state.keys.cfg = key;
+    const fmtHedgeWait = (ms) => ms >= 1000 && ms % 1000 === 0 ? (ms / 1000) + 's' : ms + 'ms';
+    const trafficParts = [(c.maxRpm ? c.maxRpm + ' RPM' : t('unlimited'))];
+    if (c.parallel > 1) trafficParts.push('×' + c.parallel);
+    else if (c.hedgeRpm > 0) trafficParts.push(t('hedgeChip').toLowerCase() + ' ' + c.hedgeRpm + (c.hedgeBefore > 0 ? '/' + fmtHedgeWait(c.hedgeBefore) : ''));
+    const timeoutVal = c.headersTimeout + '/' + c.attemptTimeout + (c.preludeIdle > 0 ? '/' + c.preludeIdle : '') + '/' + c.hold + 's';
+    const timeoutTip = t('timeouts') + ': ' + t('headers') + ' ' + c.headersTimeout + 's · ' + t('attempts') + ' ' + c.attemptTimeout + 's' +
+      (c.preludeIdle > 0 ? ' · ' + t('preludeIdleChip') + ' ' + c.preludeIdle + 's' : '') + ' · Hold ' + c.hold + 's';
+    const activeFlags = [];
+    if (c.gzipPost) activeFlags.push('gzip');
+    if (c.suppressModelsEtag) activeFlags.push('no-etag');
+    if (c.modelsTtl > 0) activeFlags.push('models ' + c.modelsTtl + 's');
+    if (c.rotate) activeFlags.push(t('rotateChip').toLowerCase() + ' ×' + c.rotateEvery);
+    if (c.respectRetryAfter) activeFlags.push('retry-after');
+    const flagsTip = 'Gzip: ' + t(c.gzipPost ? 'on' : 'off') + ' · ETag: ' + t(c.suppressModelsEtag ? 'suppressed' : 'forwarded') +
+      ' · Models TTL: ' + (c.modelsTtl ? c.modelsTtl + 's' : t('off')) + ' · ' + t('rotateChip') + ': ' + (c.rotate ? '×' + c.rotateEvery : t('off'));
     const chips = [
-      ['PID', c.pid],
-      [t('port'), '127.0.0.1:' + c.port],
-      [t('route'), c.proxy || t('direct')],
-      [t('parallel'), c.parallel],
-      ['Max RPM', c.maxRpm || t('off')],
-      [t('timeouts'), c.headersTimeout + 's / ' + c.attemptTimeout + 's / ' + c.hold + 's'],
-      ['Gzip', t(c.gzipPost ? 'on' : 'off')],
-      ['ETag', t(c.suppressModelsEtag ? 'suppressed' : 'forwarded')],
-      ['Models TTL', c.modelsTtl ? c.modelsTtl + 's' : t('off')],
-      [t('uptime'), upStr],
+      ['', '127.0.0.1:' + c.port + ' · ' + (c.proxy || t('direct')), t('port') + ' 127.0.0.1:' + c.port + ' · ' + t('route') + ': ' + (c.proxy || t('direct'))],
+      ['', trafficParts.join(' · '), t('parallel') + ': ' + c.parallel + ' · Max RPM: ' + (c.maxRpm || t('off')) + (c.parallel === 1 && c.hedgeRpm > 0 ? ' · ' + t('hedgeChip') + ': ' + c.hedgeRpm + ' RPM (after ' + c.hedgeAfter + (c.hedgeBefore > 0 ? ', ' + c.hedgeBefore + 'ms' : '') + ')' : '')],
+      [t('timeouts'), timeoutVal, timeoutTip],
     ];
-    let html = chips.map(([k, v]) => '<span class="cfg-chip">' + esc(k) + ' <strong>' + esc(v) + '</strong></span>').join('');
-    if (c.hasSavedConfig) html += '<span class="cfg-chip saved">' + esc(t('customConfig')) + '</span>';
+    if (activeFlags.length) chips.push(['', activeFlags.join(' · '), flagsTip]);
+    chips.push(['PID', c.pid + ' · ' + upStr, 'PID ' + c.pid + ' · ' + t('uptime') + ' ' + upStr]);
+    let html = chips.map(([k, v, tip]) => '<span class="cfg-chip" title="' + esc(tip) + '">' + (k ? esc(k) + ' ' : '') + '<strong>' + esc(v) + '</strong></span>').join('');
+    if (c.hasSavedConfig) html += '<button type="button" class="cfg-chip saved" id="cfgSavedChip" title="' + esc(t('settingsTitle')) + '">' + esc(t('customConfig')) + '</button>';
     $('configStrip').innerHTML = html;
+    $('cfgSavedChip')?.addEventListener('click', openSettings);
   }
 
   function renderAlerts(s) {
     const rt = s.runtime;
     const banner = $('alertBanner');
+    state.proxyCooldownUntil = rt.proxyCooldownMs > 0 ? s.now + rt.proxyCooldownMs : 0;
     if (rt.proxyCooldownMs > 0) {
       banner.className = 'alert-banner show';
       $('alertText').textContent = t('failedStatus') + ' · proxy circuit breaker (' + (rt.proxyFailureKey || 'proxy_error') + ')';
-      $('alertRight').textContent = (rt.proxyCooldownMs / 1000).toFixed(1) + 's remaining';
+      $('alertRight').textContent = (rt.proxyCooldownMs / 1000).toFixed(1) + 's ' + t('remaining');
     } else if (rt.routeCooldownMs > 0) {
       banner.className = 'alert-banner show warn';
       $('alertText').textContent = t('degraded') + ' · HTTP 429 route_rate_limit_exceeded';
-      $('alertRight').textContent = (rt.routeCooldownMs / 1000).toFixed(1) + 's remaining';
+      $('alertRight').textContent = (rt.routeCooldownMs / 1000).toFixed(1) + 's ' + t('remaining');
     } else if (!s.kpi || !s.kpi.modelCalls) {
       banner.className = 'alert-banner show info';
       $('alertText').textContent = t('noData');
@@ -2406,10 +2508,13 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     $('kSuccess').textContent = k.successRate != null ? k.successRate.toFixed(1) + '%' : '—';
     $('kSuccess').style.color = k.successRate == null ? 'var(--text)' : k.successRate >= 98 ? 'var(--green)' : k.successRate >= 90 ? 'var(--amber)' : 'var(--rose)';
+    const goneTip = k.clientGone
+      ? (t('waitingShort') + ': ' + (k.clientGoneWaiting || 0) + ' · ' + t('streamingShort') + ': ' + (k.clientGoneStreaming || 0))
+      : '';
     $('kSuccessSub').innerHTML =
       '<span>' + (state.language === 'ru' ? 'с 1-й' : '1st') + ' <strong class="num">' + k.firstTry + '</strong> (' + (k.firstTryRate != null ? k.firstTryRate + '%' : '—') + ')</span>' +
       '<span>' + (state.language === 'ru' ? 'ошибки' : 'Fail') + ' <strong class="num">' + k.failed + '</strong></span>' +
-      '<span>' + (state.language === 'ru' ? 'отмена' : 'Gone') + ' <strong class="num">' + k.clientGone + '</strong></span>';
+      '<span' + (goneTip ? ' title="' + esc(goneTip) + '"' : '') + '>' + (state.language === 'ru' ? 'отмена' : 'Gone') + ' <strong class="num">' + k.clientGone + '</strong>' + (k.clientGoneWaiting ? ' (' + k.clientGoneWaiting + ')' : '') + '</span>';
 
     $('kOverload').textContent = k.overloadRate != null ? k.overloadRate.toFixed(1) + '%' : '—';
     $('kOverload').style.color = k.overloadRate == null ? 'var(--text)' : k.overloadRate >= 45 ? 'var(--rose)' : k.overloadRate >= 20 ? 'var(--amber)' : 'var(--green)';
@@ -2427,6 +2532,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('kSaved').textContent = String(k.saved);
     $('kSavedSub').innerHTML =
       '<span>' + (state.language === 'ru' ? 'из' : 'of') + ' <strong class="num">' + k.retried + '</strong> ' + (state.language === 'ru' ? 'с повторами' : 'retried') + '</span>' +
+      (k.hedgeSaved > 0 ? '<span>+<strong class="num">' + k.hedgeSaved + '</strong> ' + (state.language === 'ru' ? 'хедж' : 'hedge') + '</span>' : '') +
       (k.savedWaitSec > 0 ? '<span>~<strong class="num">' + fmtDur(k.savedWaitSec) + '</strong> ' + (state.language === 'ru' ? 'оценка' : 'saved') + '</span>' : '<span>' + (state.language === 'ru' ? 'всего ' + k.modelCalls : k.modelCalls + ' calls') + '</span>');
 
     $('kLimits').textContent = k.route429Count + ' / ' + k.timeoutsTotal;
@@ -2442,6 +2548,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('kModelsSub').innerHTML =
       '<span>/models <strong class="num">' + k.models.hit + '/' + mTotal + '</strong></span>' +
       '<span>POST <strong class="num">' + fmtBytes(k.reqBytes.p50) + '</strong></span>' +
+      '<span>' + t('responseSize') + ' <strong class="num">' + fmtBytes(k.responseBytes.p50) + '</strong></span>' +
       (k.gzip ? '<span>gzip <strong class="num">' + k.gzip.ratio + '%</strong></span>' : (topReason ? '<span class="dim">' + esc(topReason[0]) + '</span>' : ''));
   }
 
@@ -2576,7 +2683,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
   function renderAnalytics(s) {
     const k = s.kpi;
-    const key = JSON.stringify([k.queueMs, k.headersMs, k.afterHeadersMs, k.streamMs, s.attemptBreakdown, k.activities]);
+    const key = JSON.stringify([k.queueMs, k.headersMs, k.afterHeadersMs, k.streamMs, s.attemptBreakdown, k.activities, k.byModel, k.hedges]);
     if (state.keys.ana === key) return;
     state.keys.ana = key;
 
@@ -2618,6 +2725,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     $('activityPills').innerHTML = acts.length
       ? acts.slice(0, 5).map(([name, cnt]) => '<span class="mini-pill">' + esc(name) + ' <strong>' + cnt + '</strong></span>').join('')
       : '<span class="dim">' + t('noActivity') + '</span>';
+
+    const mPills = [];
+    for (const m of (k.byModel || [])) {
+      const tip = m.model + ': ' + m.overload + '/' + m.n + ' ' + t('overload').toLowerCase() + (m.outP50 != null ? ' · p50 ' + fmtMs(m.outP50) : '');
+      mPills.push('<span class="mini-pill" title="' + esc(tip) + '">' + esc(m.model) + ' <strong>' + m.overloadPct + '%</strong>' + (m.outP50 != null ? ' <span class="dim">' + fmtMs(m.outP50) + '</span>' : '') + '</span>');
+    }
+    if (k.hedges && k.hedges.sent > 0) {
+      const winPct = Math.round((100 * k.hedges.won) / k.hedges.calls);
+      mPills.push('<span class="mini-pill">' + esc(t('hedgeWonShort')) + ' <strong>' + k.hedges.won + '/' + k.hedges.calls + '</strong> <span class="dim">(' + winPct + '%)</span></span>');
+    }
+    $('modelAnalytics').classList.toggle('hidden', !mPills.length);
+    $('modelPills').innerHTML = mPills.join('');
   }
 
   function renderFeed() {
@@ -2650,7 +2769,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     const tb = $('reqTbody');
     const focusedId = tb.contains(document.activeElement) ? document.activeElement.dataset.rid : null;
     if (!rows.length) {
-      tb.innerHTML = '<tr><td colspan="11" class="dim" style="text-align:center;padding:24px">' + t('noRequests') + '</td></tr>';
+      tb.innerHTML = '<tr><td colspan="12" class="dim" style="text-align:center;padding:24px">' + t('noRequests') + '</td></tr>';
       return;
     }
 
@@ -2680,6 +2799,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         '<td class="right mono">' + fmtMs(r.first_event_ms) + '</td>' +
         '<td class="right mono">' + fmtMs(r.total_ms) + '</td>' +
         '<td class="right mono muted">' + fmtBytes(r.req_bytes) + '</td>' +
+        '<td class="right mono muted">' + fmtBytes(r.response_bytes) + '</td>' +
         '<td class="muted" title="' + esc(detailParts.join(' · ')) + '">' + esc(detailParts.join(' · ') || '—') + '</td>' +
       '</tr>';
       if (expanded) {
@@ -2691,7 +2811,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           const details = [a.model || '-', a.status != null ? 'HTTP ' + a.status : '', a.retry_after_s != null ? t('retryAfter') + ' ' + a.retry_after_s + 's' : ''].filter(Boolean).join(' · ');
           return '<div class="attempt-step ' + kind + '"><span class="step-num">' + esc(a.attempt ?? '—') + '</span><div class="step-main"><strong>' + esc(label) + '</strong><span>' + esc(details) + '</span></div><span class="step-time">' + fmtMs(a.elapsed_ms) + '</span></div>';
         }).join('') : '<div class="dim">' + esc(t('noAttempts')) + '</div>';
-        html += '<tr class="detail-row"><td colspan="11">' +
+        html += '<tr class="detail-row"><td colspan="12">' +
           '<div class="detail-head"><strong class="mono">' + esc(t('request')) + ' · ' + esc(r.request_id) + '</strong>' +
           '<button class="copy-json-btn" data-copy="' + esc(r.request_id) + '">' + esc(t('copyJson')) + '</button></div>' +
           '<div class="detail-layout"><div class="detail-section"><div class="detail-section-title">' + esc(t('attemptTimeline')) + '</div><div class="attempt-timeline">' + timeline + '</div></div>' +

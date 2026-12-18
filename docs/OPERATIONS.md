@@ -49,10 +49,11 @@ curl.exe --noproxy 127.0.0.1 "http://127.0.0.1:8787/_relay/stats?window=1h"
 
 The most useful first checks are
 
-1. `runtime.active` and `runtime.queuePending`
+1. `active` and `runtime.queuePending`
 2. `kpi.successRate` and `kpi.firstTryRate`
 3. `kpi.overloadRate`, `kpi.route429Count`, and `kpi.timeoutsTotal`
-4. `recentRequests` for the final outcome and retry count
+4. `kpi.responseBytes` and the Request list's Response column for response sizes
+5. `recentRequests` for the final outcome and retry count
 
 Do not treat a high overload count as proof of a specific server shard. The
 relay can observe the response code and timing, but it cannot identify the
@@ -92,6 +93,10 @@ Change one policy at a time and compare a similar traffic window.
    caution, not proof. Compare `hedges`, `won_by_hedge` and timeouts.
 7. Use `--parallel` or `--hedge-delay` only after measuring the extra
    upstream traffic.
+8. Treat `--hedge-before` and `--prelude-idle` as opt-in experiments. Both can
+   add real upstream attempts or sends; compare `hedges`, `won_by_hedge`,
+   timeouts, and `prelude_idle_timeout` attempt reasons before keeping them
+   enabled.
 
 The default model rotation is disabled. Enable `--rotate` explicitly when
 switching models is part of the intended policy.

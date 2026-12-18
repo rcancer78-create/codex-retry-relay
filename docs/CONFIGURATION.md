@@ -30,7 +30,7 @@ saved file.
 | `hedgeDelay` | integer | `0..60000` milliseconds | `0` |
 | `hedgeRpm` | integer | `0..10000` sends per minute, `0` = off | `0` |
 | `hedgeAfter` | integer | `0..100` refusals | `1` |
-| `hedgeBefore` | integer | `0..60000` milliseconds, requires `hedgeRpm` | `0` |
+| `hedgeBefore` | integer | `0..60000` milliseconds; requires `hedgeRpm > 0` and `parallel = 1` | `0` |
 | `rotate` | boolean | `true` or `false` | `false` |
 | `rotateEvery` | integer | `1..100` attempts | `3` |
 | `respectRetryAfter` | boolean | `true` or `false` | `false` |
@@ -40,6 +40,13 @@ saved file.
 The API rejects invalid values as a single patch. It accepts `"__KEEP__"` for
 `proxy` when a caller wants to update other fields without changing the current
 proxy.
+
+`preludeIdle` retries a pre-output stream when no non-heartbeat SSE event
+arrives for the configured number of seconds; heartbeats (`: keep-alive`,
+`keepalive`) do not reset that timer. `hedgeBefore` only applies to the first
+attempt while no refusal has been observed yet. If `hedgeBefore > 0` is
+configured while `hedgeRpm` is `0` or `parallel > 1`, the relay logs a warning
+and ignores speculative hedging.
 
 ## Startup-only fields
 

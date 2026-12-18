@@ -333,6 +333,14 @@ for (const args of [['--hold', 'abc'], ['--rotate-every', '0'], ['--port', '7000
   });
 }
 
+test('--help prints options and exits with code 0', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL('./codex_retry_relay.mjs', import.meta.url)), '--help'], { encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  assert.match(r.stdout, /--prelude-idle SEC/);
+});
+
 test('relay.pid holds the relay pid while it runs', async (t) => {
   const { relay } = await setup(t, () => {});
   const { readFile } = await import('node:fs/promises');
@@ -431,6 +439,7 @@ test('request_summary has request size parts and commit reason, without content'
   await delay(100);
   const s = summaryOf(log());
   assert.equal(s.req_bytes, Buffer.byteLength(body));
+  assert.equal(s.response_bytes, Buffer.byteLength(OK));
   assert.equal(s.input_items, 1);
   assert.ok(s.input_bytes > 0 && s.tools_bytes > 0 && s.instructions_bytes === 'SECRET-INSTR'.length);
   assert.equal(s.commit_reason, 'response.output_item.added');
@@ -1510,6 +1519,50 @@ test('--hedge-before: a silent first attempt gets one bounded spare copy', { tim
   assert.equal(s.won_attempt, 2);
 });
 
+test('--hedge-before: no spare copy when the primary answers before the silence delay', { timeout: 12000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    await delay(100);
+    res.end(OK);
+  }, ['--hedge-rpm', '12', '--hedge-before', '400']);
+  const r = await request(port);
+  assert.ok(r.body.includes('response.completed'));
+  await delay(500);
+  assert.equal(upstream.count, 1);
+  assert.equal(responseSummary(log()).hedges, undefined);
+});
+
+test('--hedge-before: the earliest eligible spare-copy timer wins', { timeout: 12000 }, async (t) => {
+  const closed = [];
+  const { port, upstream, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) {
+      const timer = setInterval(() => res.write(': keep-alive\n\n'), 40);
+      res.on('close', () => { clearInterval(timer); closed.push(n); });
+      return;
+    }
+    await delay(60);
+    res.end(OK);
+  }, ['--hedge-rpm', '12', '--hedge-after', '0', '--hedge-delay', '100', '--hedge-before', '5000']);
+  const started = Date.now();
+  const r = await request(port, { timeout: 2500 });
+  assert.ok(r.body.includes('response.completed'));
+  assert.equal(upstream.count, 2);
+  assert.ok(Date.now() - started < 2000, 'spare copy waited for the slower silence timer');
+  await delay(80);
+  assert.deepEqual(closed, [1]);
+  const s = responseSummary(log());
+  assert.equal(s.hedges, 1);
+  assert.equal(s.won_by_hedge, true);
+});
+
+test('--hedge-before: warns when hedgeRpm is disabled', async (t) => {
+  const { log } = await setup(t, (req, res) => res.end(), ['--hedge-before', '500']);
+  assert.match(log(), /warning: hedgeBefore=500ms is ignored/);
+});
+
 test('--hedge-rpm: a busy minute blocks the copy, the ordinary retry still works', { timeout: 15000 }, async (t) => {
   const { port, upstream, log } = await setup(t, async (req, res, n) => {
     res.setHeader('content-type', 'text/event-stream');
@@ -1607,6 +1660,43 @@ test('--prelude-idle retries a stream that only sends heartbeats before output',
   assert.ok(first.heartbeats > 0);
 });
 
+test('--prelude-idle retries when attempt timeout is disabled or clipped to hold', { timeout: 20000 }, async (t) => {
+  for (const args of [['--attempt-timeout', '0', '--hold', '8'], ['--attempt-timeout', '30', '--hold', '10']]) {
+    const { port, upstream, log } = await setup(t, async (req, res, n) => {
+      res.setHeader('content-type', 'text/event-stream');
+      res.write(sse('response.created'));
+      if (n === 1) {
+        const timer = setInterval(() => res.write(': keep-alive\n\n'), 40);
+        res.on('close', () => clearInterval(timer));
+        return;
+      }
+      res.end(OK);
+    }, ['--prelude-idle', '1', '--max', '3', ...args]);
+    const r = await request(port);
+    assert.ok(r.body.includes('response.completed'), `expected retry with ${args.join(' ')}: ${r.status} ${r.body}`);
+    assert.equal(upstream.count, 2);
+    const first = attemptsOf(log()).find((a) => a.attempt === 1);
+    assert.equal(first.reason, 'prelude_idle_timeout');
+  }
+});
+
+test('--prelude-idle: useful events reset the timer and commit disarms it', { timeout: 15000 }, async (t) => {
+  const { port, upstream, log } = await setup(t, async (req, res) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    for (let i = 0; i < 4; i++) { await delay(350); res.write(sse('response.in_progress')); }
+    res.write(sse('response.output_text.delta', { delta: 'ok' }));
+    await delay(1200);
+    res.end(sse('response.completed', { response: { id: 'resp_slow_prelude' } }));
+  }, ['--prelude-idle', '1', '--attempt-timeout', '8']);
+  const r = await request(port);
+  assert.equal(r.status, 200);
+  assert.equal(upstream.count, 1);
+  assert.ok(r.body.includes('response.completed'));
+  const attempt = attemptsOf(log()).find((a) => a.attempt === 1);
+  assert.equal(attempt.result, 'output');
+});
+
 test('images are counted, their data never reaches the log', async (t) => {
   const { port, log } = await setup(t, (req, res) => { res.setHeader('content-type', 'text/event-stream'); res.end(OK); });
   const image_url = 'data:image/png;base64,U0VDUkVUSU1BR0U=';
@@ -1666,4 +1756,130 @@ test('--hedge-rpm: a refused main attempt is replaced at once even when there is
   assert.equal(s.won_attempt, 4);
   assert.equal(s.won_by_hedge, undefined);
   assert.equal(s.retries, 2);
+});
+
+test('config API rejects non-number integer fields instead of coercing empty or boolean values', async (t) => {
+  const { port } = await setup(t, (req, res) => res.end());
+  const post = (body) => request(port, {
+    path: '/_relay/config', body: JSON.stringify(body),
+    headers: { 'content-type': 'application/json', 'x-relay-ui': '1', origin: `http://127.0.0.1:${port}` },
+  });
+  for (const bad of [{ maxRpm: '' }, { headersTimeout: null }, { idle: false }, { max: true }, { hold: '240' }]) {
+    const r = await post(bad);
+    assert.equal(r.status, 400, JSON.stringify(bad));
+    assert.equal(JSON.parse(r.body).ok, false);
+  }
+});
+
+test('cancelled spare copies do not overwrite lastDecision for the next request', { timeout: 12000 }, async (t) => {
+  const { port, log } = await setup(t, async (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    if (n === 1) {
+      const timer = setInterval(() => res.write(': keep-alive\n\n'), 40);
+      res.on('close', () => clearInterval(timer));
+      return;
+    }
+    if (n === 2) { await delay(80); return res.end(OK); }
+    res.end(OK);
+  }, ['--hedge-rpm', '12', '--hedge-before', '200']);
+  assert.ok((await request(port)).body.includes('response.completed'));
+  await delay(150);
+  assert.ok((await request(port)).body.includes('response.completed'));
+  await delay(100);
+  const rows = attemptsOf(log());
+  const winnerRow = rows.find((a) => a.attempt === 2 && a.result === 'output');
+  const nextReqRow = rows.find((a) => a.seq === 3);
+  assert.ok(winnerRow && nextReqRow);
+  assert.equal(nextReqRow.previous_seq, winnerRow.seq);
+});
+
+test('relay_status handles hedge-won calls, missing log dir, and prelude_idle without events', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const script = fileURLToPath(new URL('./relay_status.mjs', import.meta.url));
+  const work = await mkdtemp(join(tmpdir(), 'codex-relay-status-extra-'));
+  try {
+    let missingCode = 0;
+    try { execFileSync(process.execPath, [script, '--log', join(work, 'no-such-dir', 'relay.log')], { encoding: 'utf8' }); }
+    catch (e) { missingCode = e.status; }
+    assert.equal(missingCode, 2);
+
+    const logFile = join(work, 'relay.log');
+    const p = (n) => String(n).padStart(2, '0');
+    const d = new Date(Date.now() - 60e3);
+    const off = -d.getTimezoneOffset();
+    const ts = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${off >= 0 ? '+' : '-'}${p(Math.floor(Math.abs(off) / 60))}:${p(Math.abs(off) % 60)}`;
+    const lines = [
+      `${ts} attempt_summary ${JSON.stringify({ run: 'r', seq: 1, request_id: 'q1', attempt: 1, started: d.getTime(), elapsed_ms: 15000, headers_ms: 500, last_event_ms: null, heartbeats: 2, last_heartbeat_ms: 12000, result: 'other', reason: 'prelude_idle_timeout' })}`,
+      `${ts} request_summary ${JSON.stringify({ method: 'POST', path: '/responses', attempts: 2, retries: 0, refused: 0, hedges: 1, won_by_hedge: true, response_completed: true, outcome: 'completed', first_event_ms: 8500 })}`,
+    ];
+    await writeFile(logFile, lines.join('\n') + '\n');
+    let out = '', code = 0;
+    try { out = execFileSync(process.execPath, [script, '--log', logFile, '--hours', '1'], { encoding: 'utf8' }); }
+    catch (e) { out = e.stdout; code = e.status; }
+    assert.equal(code, 1);
+    assert.match(out, /прошли с первой попытки:\s+0 /);
+    assert.match(out, /ускорено запасной копией:\s+1 /);
+    assert.match(out, /Таймауты ожидания вывода: 1/);
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('transient pre-output SSE server_error retries up to 2 times then passes through', { timeout: 15000 }, async (t) => {
+  const srvErr = 'event: error\n' + `data: ${JSON.stringify({ type: 'error', error: { type: 'server_error', code: 'server_error', message: 'You can retry' } })}\n\n`;
+  const a = await setup(t, (req, res, n) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    res.end(n <= 2 ? srvErr : OK);
+  }, ['--max', '10']);
+  const okRes = await request(a.port);
+  assert.equal(a.upstream.count, 3);
+  assert.ok(okRes.body.includes('response.completed'));
+  assert.ok(!okRes.body.includes('You can retry'));
+
+  const b = await setup(t, (req, res) => {
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(sse('response.created'));
+    res.end(srvErr);
+  }, ['--max', '10']);
+  const failRes = await request(b.port);
+  assert.equal(b.upstream.count, 3);
+  assert.ok(failRes.body.includes('server_error'));
+});
+
+test('large payloads receive adaptive headersTimeout headroom without tripping headers_timeout', { timeout: 10000 }, async (t) => {
+  const { port, upstream } = await setup(t, async (req, res) => {
+    await delay(1400);
+    res.setHeader('content-type', 'text/event-stream');
+    res.end(OK);
+  }, ['--headers-timeout', '1', '--attempt-timeout', '4']);
+  const largeBody = JSON.stringify({ model: 'gpt-6.3-astra', input: 'x'.repeat(300 * 1024) });
+  const r = await request(port, { body: largeBody });
+  assert.equal(r.status, 200);
+  assert.equal(upstream.count, 1);
+  assert.ok(r.body.includes('response.completed'));
+});
+
+test('--hedge-before skips speculative spare copy in a calm regime (<20% recent overload)', { timeout: 15000 }, async (t) => {
+  let reqCount = 0;
+  const { port, upstream, log } = await setup(t, async (req, res) => {
+    reqCount++;
+    res.setHeader('content-type', 'text/event-stream');
+    if (reqCount <= 10) return res.end(OK);
+    res.write(sse('response.created'));
+    await delay(450);
+    res.end(OK);
+  }, ['--max-rpm', '0', '--hedge-rpm', '12', '--hedge-before', '150']);
+  for (let i = 0; i < 10; i++) {
+    assert.ok((await request(port)).body.includes('response.completed'));
+  }
+  const calmRes = await request(port);
+  assert.ok(calmRes.body.includes('response.completed'));
+  await delay(100);
+  assert.equal(upstream.count, 11);
+  const s = summaryOf(log());
+  assert.equal(s.hedges, undefined);
+  assert.equal(s.hedge_before_skipped, 'calm_regime');
 });

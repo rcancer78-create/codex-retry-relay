@@ -30,8 +30,9 @@
 // --hedge-rpm N (with --parallel 1): after --hedge-after refusals of a call, send one extra copy next to the
 //   running attempt, but only while fewer than N model calls left in the last minute and nothing is queued (0 = off).
 //   Extra copies are not counted against --max. Every copy is real upstream traffic and may count towards usage.
-// --hedge-before N: with --hedge-rpm, send one spare copy after N ms without model output, even before a refusal
-//   (0 = off). This is deliberately opt-in because the copy is real upstream traffic.
+// --hedge-before N: with --hedge-rpm and --parallel 1, send one spare copy on the first attempt after N ms
+//   without model output, before any refusal (0 = off). This is deliberately opt-in because the copy is real
+//   upstream traffic and may count towards usage.
 // --proxy URL: route all upstream requests through an HTTP/HTTPS proxy (e.g. http://user:pass@host:port).
 // Invalid arguments: message in relay.log, exit code 2.
 // Budget: gives up as soon as EITHER --max attempts OR --hold seconds is exceeded;
@@ -61,6 +62,38 @@ const arg = (name, def) => {
   return i === -1 ? def : argv[i + 1];
 };
 const has = (name) => argv.includes('--' + name);
+if (has('help')) {
+  console.log(`usage: node codex_retry_relay.mjs [options]
+  --port N              loopback port (default 8787)
+  --up URL              upstream base URL
+  --proxy URL           HTTP or HTTPS proxy URL
+  --max N               sequential attempt budget (default 15)
+  --hold SEC            total pre-output budget in seconds (default 240)
+  --idle SEC            post-output idle timeout in seconds, 0 = off (default 300)
+  --parallel N          concurrent attempts, 1..4 (default 1)
+  --hedge-delay MS      delay before additional parallel attempts (default 0)
+  --hedge-rpm N         spare-copy RPM limit, 0 = off (default 0)
+  --hedge-after N       refusals before a spare copy (default 1)
+  --hedge-before MS     spare copy after pre-output silence on the first attempt, 0 = off (default 0)
+  --prelude-events N    maximum buffered pre-output SSE events (default 32)
+  --prelude-bytes N     maximum buffered pre-output bytes (default 131072)
+  --prelude-idle SEC    pre-output SSE silence before retry in seconds, 0 = off (default 0)
+  --max-rpm N           sliding model-call RPM limit, 0 = off (default 19)
+  --headers-timeout SEC upstream header timeout, 0 = off (default 15)
+  --attempt-timeout SEC first-output timeout, 0 = off (default 30)
+  --body-limit N        inbound request body limit in bytes (default 67108864)
+  --frame-limit N       diagnostic SSE frame limit in bytes (default 8388608)
+  --retry-burst N       shared retry token capacity (default 30)
+  --respect-retry-after honor retry hints for retryable overload responses
+  --models-ttl SEC      /models cache TTL in seconds, 0 = off (default 180)
+  --gzip-post           gzip-compress large POST /responses bodies
+  --suppress-models-etag remove x-models-etag from POST responses
+  --rotate              opt in to built-in model rotation
+  --no-rotate           disable model rotation
+  --rotate-every N      attempts between model rotations (default 3)
+  --help                show this help and exit`);
+  process.exit(0);
+}
 
 // Bad arguments exit with code 2 (not 0): the supervisor treats 0 as "port already taken, stop",
 // so a typo would otherwise leave the relay silently down. Non-zero makes it retry every 3 s, visibly.
@@ -74,35 +107,52 @@ const intArg = (name, def, min, max = Number.MAX_SAFE_INTEGER) => {
   }
   return n;
 };
+const INT_RULES = {
+  maxRpm: [0, 10000],
+  headersTimeout: [0, 86400],
+  attemptTimeout: [0, 86400],
+  modelsTtl: [0, 3600],
+  max: [1, 1000],
+  hold: [1, 3600],
+  idle: [0, 86400],
+  preludeIdle: [0, 86400],
+  parallel: [1, 4],
+  hedgeDelay: [0, 60000],
+  hedgeRpm: [0, 10000],
+  hedgeAfter: [0, 100],
+  hedgeBefore: [0, 60000],
+  rotateEvery: [1, 100],
+  retryBurst: [1, 10000],
+};
 const PORT = intArg('port', 8787, 1, 65535);
-let MAX_RPM = intArg('max-rpm', 19, 0, 10000);
-let HEADER_TIMEOUT = intArg('headers-timeout', 15, 0, 86400);
-let ATTEMPT_TIMEOUT = intArg('attempt-timeout', 30, 0, 86400);
+let MAX_RPM = intArg('max-rpm', 19, ...INT_RULES.maxRpm);
+let HEADER_TIMEOUT = intArg('headers-timeout', 15, ...INT_RULES.headersTimeout);
+let ATTEMPT_TIMEOUT = intArg('attempt-timeout', 30, ...INT_RULES.attemptTimeout);
 let SUPPRESS_MODELS_ETAG = has('suppress-models-etag');
 let GZIP_POST = has('gzip-post');
 const gzip = promisify(zlib.gzip);
-let MODELS_TTL = intArg('models-ttl', 180, 0, 3600);
+let MODELS_TTL = intArg('models-ttl', 180, ...INT_RULES.modelsTtl);
 const queue = new ModelQueue(MAX_RPM);
 const modelsCache = new ModelsCache(MODELS_TTL);
-let MAX = intArg('max', 15, 1);
-let HOLD = intArg('hold', 240, 1);
-let ROTATE_EVERY = intArg('rotate-every', 3, 1);
+let MAX = intArg('max', 15, ...INT_RULES.max);
+let HOLD = intArg('hold', 240, ...INT_RULES.hold);
+let ROTATE_EVERY = intArg('rotate-every', 3, ...INT_RULES.rotateEvery);
 // after the first output event: abort if the upstream sends nothing for this many seconds (0 = off)
-let IDLE = intArg('idle', 300, 0);
+let IDLE = intArg('idle', 300, ...INT_RULES.idle);
 let ROTATE = has('rotate') && !has('no-rotate');
 // model calls: how many attempts may be in flight at once (1 = one after another); the first with output wins
-let PARALLEL = intArg('parallel', 1, 1, 4);
+let PARALLEL = intArg('parallel', 1, ...INT_RULES.parallel);
 // extra parallel attempts start this many ms after the first (0 = all at once)
-let HEDGE_DELAY = intArg('hedge-delay', 0, 0, 60000);
+let HEDGE_DELAY = intArg('hedge-delay', 0, ...INT_RULES.hedgeDelay);
 // adaptive second copy: allowed only below this many sends per minute (0 = off) and after this many refusals
-let HEDGE_RPM = intArg('hedge-rpm', 0, 0, 10000);
-let HEDGE_AFTER = intArg('hedge-after', 1, 0, 100);
+let HEDGE_RPM = intArg('hedge-rpm', 0, ...INT_RULES.hedgeRpm);
+let HEDGE_AFTER = intArg('hedge-after', 1, ...INT_RULES.hedgeAfter);
 // speculative spare copy after this many ms without model output (0 = off)
-let HEDGE_BEFORE = intArg('hedge-before', 0, 0, 60000);
+let HEDGE_BEFORE = intArg('hedge-before', 0, ...INT_RULES.hedgeBefore);
 const BODY_LIMIT = intArg('body-limit', 64 * 1024 * 1024, 1024, 512 * 1024 * 1024);
 const FRAME_LIMIT = intArg('frame-limit', 8 * 1024 * 1024, 1024, 64 * 1024 * 1024);
 let RESPECT_AFTER = has('respect-retry-after');
-let RETRY_BURST = intArg('retry-burst', 30, 1, 10000);
+let RETRY_BURST = intArg('retry-burst', 30, ...INT_RULES.retryBurst);
 // Shared across chats. Initial requests never spend tokens.
 let tokens = RETRY_BURST, refillAt = performance.now();
 function takeRetryToken() {
@@ -119,6 +169,35 @@ const runId = randomUUID().slice(0, 12);
 let activeSince = null;
 let sequence = 0, previousStart = null, lastDecision = null;
 const pendingDecisions = new Set();
+const REGIME_WINDOW_MS = 5 * 60_000;
+const REGIME_MAX_SAMPLES = 20;
+const REGIME_MIN_SAMPLES = 10;
+const CALM_OVERLOAD_THRESHOLD = 0.2;
+const recentOutcomes = [];
+function recordOutcome(at, overload) {
+  recentOutcomes.push({ at, overload });
+  const cutoff = at - REGIME_WINDOW_MS;
+  while (recentOutcomes.length > REGIME_MAX_SAMPLES || (recentOutcomes.length && recentOutcomes[0].at < cutoff)) {
+    recentOutcomes.shift();
+  }
+}
+function regimeStats(now = Date.now()) {
+  const cutoff = now - REGIME_WINDOW_MS;
+  while (recentOutcomes.length && recentOutcomes[0].at < cutoff) recentOutcomes.shift();
+  const n = recentOutcomes.length;
+  if (!n) return { n: 0, overloadPct: null, calm: false };
+  const ov = recentOutcomes.reduce((sum, x) => sum + (x.overload ? 1 : 0), 0);
+  const ratio = ov / n;
+  return { n, overloadPct: Math.round(ratio * 1000) / 10, calm: n >= REGIME_MIN_SAMPLES && ratio < CALM_OVERLOAD_THRESHOLD };
+}
+function effectiveHeadersTimeoutSec(baseSec, rawBytes, attemptTimeoutSec) {
+  if (!baseSec) return 0;
+  if (rawBytes <= 256 * 1024) return baseSec;
+  const extraSteps = Math.ceil((rawBytes - 256 * 1024) / (512 * 1024));
+  const scaled = baseSec + extraSteps * 5;
+  const cap = attemptTimeoutSec ? Math.min(baseSec * 2, attemptTimeoutSec) : baseSec * 2;
+  return Math.max(baseSec, Math.min(scaled, cap));
+}
 function startObservation(requestId, n, model, bytes, started) {
   const seq = ++sequence;
   if (previousStart === null || started - previousStart >= 300000 || started < previousStart) activeSince = started;
@@ -154,7 +233,7 @@ const ROTATION = ['gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-6.1-sol', '
 const PRELUDE_MAX_EVENTS = intArg('prelude-events', 32, 1);
 const PRELUDE_MAX_BYTES = intArg('prelude-bytes', 128 * 1024, 1024, 1024 * 1024);   // counts ALL held bytes, incl. an unfinished frame
 // abort a model attempt if no non-heartbeat SSE event arrives for this many seconds before output (0 = off)
-let PRELUDE_IDLE = intArg('prelude-idle', 0, 0, 86400);
+let PRELUDE_IDLE = intArg('prelude-idle', 0, ...INT_RULES.preludeIdle);
 // an overload that took this long already cost its wait: retry at once instead of sleeping on top of it
 const SLOW_FAIL_MS = 2000;
 
@@ -202,15 +281,31 @@ const UP_PREFIX = UP?.pathname.replace(/\/$/, '');
 
 const HERE = path.dirname(fileURLToPath(import.meta.url)) + path.sep;
 const LOG = HERE + 'relay.log';
+const LOG_LIMIT = 2 * 1024 * 1024;
 const RETENTION_MS = 72 * 3600000;
-function rotateLogs() {
+const LOG_ARCHIVE_RE = /^relay\.log\.(?:1|\d{13})$/;
+function rotateLogsSync() {
   const now = Date.now();
   fs.renameSync(LOG, LOG + '.' + now);
   for (const name of fs.readdirSync(HERE)) {
-    if (!/^relay\.log\.(?:1|\d{13})$/.test(name)) continue;
+    if (!LOG_ARCHIVE_RE.test(name)) continue;
     const file = path.join(HERE, name);
-    const info = fs.lstatSync(file);
-    if (info.isFile() && now - info.mtimeMs > RETENTION_MS) fs.unlinkSync(file);
+    try {
+      const info = fs.lstatSync(file);
+      if (info.isFile() && now - info.mtimeMs > RETENTION_MS) fs.unlinkSync(file);
+    } catch {}
+  }
+}
+async function rotateLogs() {
+  const now = Date.now();
+  await fs.promises.rename(LOG, LOG + '.' + now);
+  for (const name of await fs.promises.readdir(HERE)) {
+    if (!LOG_ARCHIVE_RE.test(name)) continue;
+    const file = path.join(HERE, name);
+    try {
+      const info = await fs.promises.lstat(file);
+      if (info.isFile() && now - info.mtimeMs > RETENTION_MS) await fs.promises.unlink(file);
+    } catch {}
   }
 }
 
@@ -224,14 +319,48 @@ const stamp = () => {
     `${sign}${p(Math.floor(Math.abs(off) / 60))}:${p(Math.abs(off) % 60)}`;
 };
 let telemetry = null;
+// Buffer file writes off the hot path: append batches asynchronously, retain a
+// synchronous flush for startup errors and process exit.
+let logBuffer = '';
+let logInflight = '';
+let logFlushQueued = false;
+let logFlushing = false;
+function scheduleLogFlush() {
+  if (logFlushQueued) return;
+  logFlushQueued = true;
+  setImmediate(flushLogs);
+}
+async function flushLogs() {
+  logFlushQueued = false;
+  if (logFlushing || !logBuffer) return;
+  logFlushing = true;
+  const batch = logBuffer;
+  logBuffer = '';
+  logInflight = batch;
+  try {
+    let rotate = false;
+    try { rotate = (await fs.promises.stat(LOG)).size > LOG_LIMIT; } catch {}
+    if (rotate) { try { await rotateLogs(); } catch {} }
+    await fs.promises.appendFile(LOG, batch, 'utf8');
+  } catch {}
+  logInflight = '';
+  logFlushing = false;
+  if (logBuffer) scheduleLogFlush();
+}
+function flushLogsSync() {
+  const batch = logInflight + logBuffer;
+  if (!batch) return;
+  logInflight = '';
+  logBuffer = '';
+  try { if (fs.statSync(LOG).size > LOG_LIMIT) rotateLogsSync(); } catch {}
+  try { fs.appendFileSync(LOG, batch, 'utf8'); } catch {}
+}
 const log = (s) => {
   const line = stamp() + ' ' + s;
-  try {
-    if (fs.statSync(LOG).size > 2 * 1024 * 1024) rotateLogs();
-  } catch {}
-  try { fs.appendFileSync(LOG, line + '\n'); } catch {}
   telemetry?.onLog(line);
   console.log(line);
+  logBuffer += line + '\n';
+  scheduleLogFlush();
 };
 // Keep this helper above startup/configuration error paths. A malformed saved
 // config must be reported and ignored, rather than triggering a TDZ error
@@ -239,6 +368,7 @@ const log = (s) => {
 const errText = (e) => `${e?.name || 'Error'}: ${e?.message || e}` + (e?.cause ? ` (cause: ${e.cause.code || e.cause.message || e.cause})` : '');
 if (badArgs.length) {
   log('invalid arguments, exiting with code 2: ' + badArgs.join('; '));
+  flushLogsSync();
   process.exit(2);
 }
 const STARTED_AT = Date.now();
@@ -265,24 +395,9 @@ function currentConfigSnapshot() {
   };
 }
 
-const INT_RULES = {
-  maxRpm: [0, 10000],
-  headersTimeout: [0, 86400],
-  attemptTimeout: [0, 86400],
-  modelsTtl: [0, 3600],
-  max: [1, 1000],
-  hold: [1, 3600],
-  idle: [0, 86400],
-  preludeIdle: [0, 86400],
-  parallel: [1, 4],
-  hedgeDelay: [0, 60000],
-  hedgeRpm: [0, 10000],
-  hedgeAfter: [0, 100],
-  hedgeBefore: [0, 60000],
-  rotateEvery: [1, 100],
-  retryBurst: [1, 10000],
-};
 const BOOL_KEYS = new Set(['suppressModelsEtag', 'gzipPost', 'rotate', 'respectRetryAfter']);
+const hedgeBeforeIgnored = () => HEDGE_BEFORE > 0 && (!HEDGE_RPM || PARALLEL > 1);
+const hedgeBeforeWarning = () => `warning: hedgeBefore=${HEDGE_BEFORE}ms is ignored (requires hedgeRpm > 0 and parallel = 1)`;
 
 function applyConfig(patch, { persist = true, silent = false } = {}) {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
@@ -299,8 +414,8 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
   };
   for (const [k, [min, max]] of Object.entries(INT_RULES)) {
     if (!(k in patch)) continue;
-    const n = Number(patch[k]);
-    if (!Number.isInteger(n) || n < min || n > max) {
+    const n = patch[k];
+    if (typeof n !== 'number' || !Number.isInteger(n) || n < min || n > max) {
       errors.push(`${k}: expected integer ${min}..${max}`);
     } else {
       next[k] = n;
@@ -365,6 +480,7 @@ function applyConfig(patch, { persist = true, silent = false } = {}) {
   }
   if (!silent) {
     log(`config updated (${persist ? 'saved' : 'loaded'}): proxy=${PROXY_SAFE || 'direct'} parallel=${PARALLEL} hedgeRpm=${HEDGE_RPM} hedgeAfter=${HEDGE_AFTER} hedgeBefore=${HEDGE_BEFORE}ms maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s preludeIdle=${PRELUDE_IDLE}s hold=${HOLD}s max=${MAX} idle=${IDLE}s modelsTtl=${MODELS_TTL}s suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} rotate=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST}`);
+    if (hedgeBeforeIgnored()) log(hedgeBeforeWarning());
   }
   return { ok: true, config: currentConfigSnapshot() };
 }
@@ -385,6 +501,7 @@ if (fs.existsSync(CONFIG_PATH)) {
     log('ignored unreadable relay.config.json: ' + errText(e));
   }
 }
+if (hedgeBeforeIgnored()) log(hedgeBeforeWarning());
 
 let restarting = false;
 function requestRestart() {
@@ -415,6 +532,7 @@ telemetry = new RelayTelemetry({
     const now = Date.now();
     const rpmUsed = queue.starts.filter((t) => t > now - queue.windowMs).length;
     const retryTokens = Math.min(RETRY_BURST, tokens + (performance.now() - refillAt) / 1000);
+    const regime = regimeStats(now);
     return {
       rpmUsed,
       rpmMax: MAX_RPM,
@@ -426,6 +544,8 @@ telemetry = new RelayTelemetry({
       proxyCooldownMs: proxyFailure?.until > now ? proxyFailure.until - now : 0,
       proxyFailureKey: proxyFailure?.until > now ? proxyFailure.key : null,
       modelsCacheEntries: modelsCache.entries.size,
+      recentOverloadPct: regime.overloadPct,
+      calmRegime: regime.calm,
       restarting,
     };
   },
@@ -704,7 +824,13 @@ function rotation(primary) {
 // Store no upstream response data or account credentials between calls.
 const RETRY_HTTP = new Set([502, 503, 504]);
 const RETRY_CODES = new Set(['server_is_overloaded', 'service_unavailable_error', 'model_at_capacity', 'queue_full', 'flex_unavailable']);
+const SOFT_SSE_RETRY_CODES = new Set(['server_error']);
+const MAX_SOFT_SSE_RETRIES = 2;
 const OVERLOAD_TEXT = /server_is_overloaded|service_unavailable_error|Our servers are currently overloaded|is at capacity/i;
+function isSoftSseRetryable(j) {
+  const code = [j?.error?.code, j?.response?.error?.code, j?.code].find((c) => typeof c === 'string' && c);
+  return Boolean(code && SOFT_SSE_RETRY_CODES.has(code));
+}
 
 function errorObjects(j) {
   return [j, j?.error, j?.response?.error].filter((o) => o && typeof o === 'object');
@@ -845,11 +971,13 @@ function copyHeaders(r, res, modelSummary) {
   const cookies = r.headers.getSetCookie();
   if (cookies.length) res.setHeader('set-cookie', cookies);
 }
-function sendJsonError(res, status, message) {
+function sendJsonError(res, status, message, onBody) {
   if (res.headersSent) { res.destroy(new Error(message)); return; }
   res.statusCode = status;
   res.setHeader('content-type', 'application/json');
-  res.end(JSON.stringify({ error: { type: 'server_error', code: 'relay_error', message } }));
+  const body = JSON.stringify({ error: { type: 'server_error', code: 'relay_error', message } });
+  onBody?.(body);
+  res.end(body);
 }
 // the model call (POST .../responses) is always treated as SSE, whatever content-type the upstream sends;
 // everything else is SSE only if it says so
@@ -878,12 +1006,22 @@ async function handleHttp(req, res) {
     // attempts count also includes parallel attempts that were simply cancelled, so use refused for statistics
     queue_ms: 0, first_activity_ms: null, first_activity: null, timeouts: 0,
     route_wait_ms: 0, route_limits: 0, parallel: 1, retries: 0, refused: 0, won_attempt: null,
+    response_bytes: 0,
   };
   let attempt = 0, cancelledParallel = 0;
   let active = null;
   let completedCloseTimer;
+  const countResponseBytes = (chunk) => {
+    const n = typeof chunk === 'string' ? Buffer.byteLength(chunk) : Number(chunk?.byteLength) || 0;
+    if (n > 0) summary.response_bytes += n;
+  };
+  const endResponse = (chunk) => {
+    countResponseBytes(chunk);
+    return res.end(chunk);
+  };
   const write = async (chunk) => {
     if (clientGone || res.destroyed) return false;
+    countResponseBytes(chunk);
     if (!res.write(chunk)) {
       try { await once(res, 'drain', { signal: gone.signal }); }
       catch (e) { if (!clientGone) throw e; }
@@ -989,7 +1127,7 @@ async function handleHttp(req, res) {
     summary.outcome = 'failed';
     summary.error_code = 'body_too_large';
     res.setHeader('connection', 'close');
-    sendJsonError(res, 413, 'relay: request body too large');
+    sendJsonError(res, 413, 'relay: request body too large', countResponseBytes);
     req.resume();
   };
   if (Number(req.headers['content-length']) > BODY_LIMIT) return rejectLarge();
@@ -1054,7 +1192,7 @@ async function handleHttp(req, res) {
       summary.outcome = 'completed';
       copyHeaders(hit, res);
       res.setHeader('age', Math.max(0, Math.floor((Date.now() - hit.at) / 1000)));
-      return res.end(hit.body);
+      return endResponse(hit.body);
     }
     summary.models_cache = 'miss';
     if (!pending) publish = modelsCache.begin(cacheKey, res);
@@ -1064,7 +1202,7 @@ async function handleHttp(req, res) {
     summary.outcome = 'failed';
     summary.error_code = proxyFailure.key;
     res.setHeader('retry-after', Math.ceil((proxyFailure.until - Date.now()) / 1000));
-    return sendJsonError(res, 503, 'relay: proxy temporarily unavailable (' + proxyFailure.key + ')');
+    return sendJsonError(res, 503, 'relay: proxy temporarily unavailable (' + proxyFailure.key + ')', countResponseBytes);
   }
   const started = Date.now();
   const deadline = started + HOLD * 1000;           // --hold bounds the whole wait for the first content
@@ -1073,11 +1211,12 @@ async function handleHttp(req, res) {
   const canRetry = isModelCall(req) || ['GET', 'HEAD'].includes(req.method);
   const MAX_ATTEMPTS = canRetry ? MAX * WIDTH : 1;                  // --max counts rounds: with --parallel N up to N×max attempts
   const hedgeRpm = isModelCall(req) && WIDTH === 1 ? HEDGE_RPM : 0;
-  const hedgeAfter = HEDGE_AFTER, hedgeDelay = HEDGE_DELAY;
+  const hedgeAfter = HEDGE_AFTER, hedgeDelay = HEDGE_DELAY, hedgeBefore = HEDGE_BEFORE, preludeIdle = PRELUDE_IDLE;
   let hedges = 0;                                    // extra copies do not use up --max
   const spent = () => attempt - hedges >= MAX_ATTEMPTS;
   let winner = null;
   let fastFailures = 0;
+  let softSseRetries = 0;
   let retryAt = 0;
   let stopReason = null;
   let lastHttp = null;
@@ -1101,7 +1240,7 @@ async function handleHttp(req, res) {
       res.statusCode = 429;
       res.setHeader('content-type', 'application/json');
       res.setHeader('retry-after', Math.ceil((queue.until - Date.now()) / 1000));
-      return res.end(JSON.stringify({ error: { code: summary.error_code, message: 'Route cooldown exceeds relay hold' } }));
+      return endResponse(JSON.stringify({ error: { code: summary.error_code, message: 'Route cooldown exceeds relay hold' } }));
     }
     if (lastHttp && !res.headersSent) {
       summary.upstream_request_id = lastHttp.requestId;
@@ -1114,7 +1253,7 @@ async function handleHttp(req, res) {
         res.setHeader('retry-after', Math.ceil(remaining / 1000));
         if (res.hasHeader('retry-after-ms')) res.setHeader('retry-after-ms', remaining);
       }
-      return res.end(lastHttp.txt);
+      return endResponse(lastHttp.txt);
     }
     if (lastOverload && !res.headersSent) {
       res.statusCode = 200;                         // the upstream itself reports overload as a 200 SSE error event
@@ -1127,11 +1266,11 @@ async function handleHttp(req, res) {
       observeSse(lastOverload.frame);
       summary.outcome ??= 'failed';
       summary.error_code ??= 'upstream_overload';
-      res.end(lastOverload.frame);
+      endResponse(lastOverload.frame);
     } else {
       summary.outcome = 'failed';
       summary.error_code = 'relay_error';
-      sendJsonError(res, why === 'hold' ? 504 : 503, `relay: ${why}, attempts=${attempt}`);
+      sendJsonError(res, why === 'hold' ? 504 : 503, `relay: ${why}, attempts=${attempt}`, countResponseBytes);
     }
   };
 
@@ -1169,11 +1308,19 @@ async function handleHttp(req, res) {
     });
     if (observation && hedge) observation.hedge = true;
     live.add(att);
-    if (!hedge && summary.refused >= hedgeAfter) armHedge(hedgeDelay);
-    if (!hedge && HEDGE_BEFORE > 0 && summary.refused === 0 && attempt === 1) armHedge(HEDGE_BEFORE);
+    if (!hedge) {
+      const hedgeMs = [];
+      if (summary.refused >= hedgeAfter) hedgeMs.push(hedgeDelay);
+      if (hedgeBefore > 0 && summary.refused === 0 && attempt === 1) {
+        if (regimeStats(att.t0).calm) summary.hedge_before_skipped = 'calm_regime';
+        else hedgeMs.push(hedgeBefore);
+      }
+      if (hedgeMs.length) armHedge(Math.min(...hedgeMs));
+    }
     const modelCall = isModelCall(req);
     const attemptEnd = modelCall && ATTEMPT_TIMEOUT ? Math.min(deadline, att.t0 + ATTEMPT_TIMEOUT * 1000) : deadline;
-    const headersEnd = modelCall && HEADER_TIMEOUT ? Math.min(attemptEnd, att.t0 + HEADER_TIMEOUT * 1000) : attemptEnd;
+    const hdrSec = effectiveHeadersTimeoutSec(HEADER_TIMEOUT, rawBody.length, ATTEMPT_TIMEOUT);
+    const headersEnd = modelCall && hdrSec ? Math.min(attemptEnd, att.t0 + hdrSec * 1000) : attemptEnd;
     const arm = end => {
       clearTimeout(att.timer);
       att.timer = setTimeout(() => {
@@ -1184,25 +1331,30 @@ async function handleHttp(req, res) {
     let preludeIdleTimer = null;
     const armPreludeIdle = () => {
       clearTimeout(preludeIdleTimer);
-      if (!PRELUDE_IDLE || att.committed || att.cancelled) return;
+      if (!modelCall || !preludeIdle || att.committed || att.cancelled) return;
       preludeIdleTimer = setTimeout(() => {
         if (att.committed || att.cancelled || clientGone) return;
         att.preludeIdle = true;
         att.ac.abort();
-      }, PRELUDE_IDLE * 1000);
+      }, preludeIdle * 1000);
     };
     arm(headersEnd);
     const done = (o) => {
       clearTimeout(att.timer);
       clearTimeout(preludeIdleTimer);
+      clearTimeout(hedgeTimer);
+      hedgeTimer = null;
       live.delete(att);
       const reason = o.reason || o.why || o.type;
       if (observation) {
         const at = Date.now();
         pendingDecisions.delete(observation.seq);
-        lastDecision = { seq: observation.seq, at };
         const result = o.reason === 'overload' || o.overload ? 'overload' :
           o.kind === 'content' && o.ev && TEXT_EVENT.test(o.ev.type) ? 'output' : 'other';
+        if (result === 'output' || result === 'overload') {
+          lastDecision = { seq: observation.seq, at };
+          recordOutcome(at, result === 'overload');
+        }
         const attemptRow = {
           ...observation, result, reason, status: r?.status ?? null, elapsed_ms: at - att.t0,
           proxy_connect_ms: timing.proxy_connect_ms, headers_ms: timing.headers_ms, sse_ms: timing.sse_ms,
@@ -1223,7 +1375,8 @@ async function handleHttp(req, res) {
     };
     const timeout = phase => {
       summary.timeouts++;
-      const exhausted = Date.now() >= deadline || (phase === 'headers' ? headersEnd : attemptEnd) >= deadline;
+      const phaseEnd = phase === 'headers' ? headersEnd : phase === 'content' ? attemptEnd : 0;
+      const exhausted = !canRetry || Date.now() >= deadline || phaseEnd >= deadline;
       trace(`attempt ${n}: ${phase} timeout after ${Date.now() - att.t0}ms`);
       return done({ type: exhausted ? 'hold' : 'retry', reason: phase + '_timeout', slow: true });
     };
@@ -1320,13 +1473,15 @@ async function handleHttp(req, res) {
         const { value, done: eof } = await reader.read();
         if (eof) break;
         if (clientGone || att.cancelled) { att.ac.abort(); return done({ type: 'cancelled' }); }
+        if (att.preludeIdle) return timeout('prelude_idle');
+        if (att.timedOut) return timeout('content');
         const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         pending.push(chunk);
         // Latin-1 maps one character to each byte, so framing preserves the exact bytes.
         st.buf += chunk.toString('latin1');
         for (const raw of takeEvents(st)) {
           const frame = Buffer.from(raw, 'latin1');
-          const ev = classify(dec.decode(frame, { stream: true }));
+          const ev = classify(dec.decode(frame));
           if (ev.type && timing.sse_ms === null) {
             timing.sse_ms = Date.now() - att.t0;
             summary.first_sse_ms ??= elapsed();
@@ -1355,6 +1510,14 @@ async function handleHttp(req, res) {
             trace(`${tag}: overloaded at ${took}ms`);
             // Connection setup and upload can mask an immediate SSE rejection.
             return done({ type: 'retry', ra, reason: 'overload', slow: took - timing.sse_ms >= SLOW_FAIL_MS });
+          }
+          if (ev.kind === 'error' && canRetry && isSoftSseRetryable(ev.j) && softSseRetries < MAX_SOFT_SSE_RETRIES) {
+            softSseRetries++;
+            lastHttp = null;
+            void drainTail(reader, att.ac, 180);
+            lastOverload = { frame: Buffer.concat([...preludeFrames, frame]), requestId: att.requestId };
+            trace(`attempt ${n}: transient SSE server_error (${softSseRetries}/${MAX_SOFT_SSE_RETRIES}), retrying: ${ev.sig}`);
+            return done({ type: 'retry', reason: 'server_error', slow: false });
           }
           if (ev.kind === 'error' || ev.kind === 'overload') {
             trace(`attempt ${n}: upstream error (${ev.type}) passed to client: ${ev.sig}`);
@@ -1397,8 +1560,6 @@ async function handleHttp(req, res) {
     clearTimeout(hedgeTimer);
     hedgeTimer = setTimeout(() => {
       if (scheduled.signal.aborted || clientGone || winner || stopReason || live.size !== 1 || racers.size !== 1) return;
-      const [runningAttempt] = live;
-      if (runningAttempt?.committed) return;
       let running;
       const sent = Date.now() >= retryAt && !(proxyFailure?.until > Date.now()) &&
         queue.trySpare(hedgeRpm, () => {
@@ -1442,7 +1603,7 @@ async function handleHttp(req, res) {
       if (isModelCall(req) && !stopReason && !winner && !spent()) {
         telemetry.onRequestStage(requestId, { stage: queue.until > Date.now() ? 'cooldown' : 'queued' });
         const state = await queue.enqueue({
-          owner: requestId, first: () => attempt === 0, deep: () => retry && attempt >= 2, signal: scheduled.signal, deadline, dispatch,
+          owner: requestId, first: () => attempt === 0, deep: () => retry && (attempt - hedges) >= 2, signal: scheduled.signal, deadline, dispatch,
           observe(ms, route) {
             summary.queue_ms += ms;
             summary.route_wait_ms += route;
@@ -1511,6 +1672,11 @@ async function handleHttp(req, res) {
       if (racers.size && (!stopReason || live.size)) continue; // another attempt may still produce the answer
       break;
     }
+    if (a.type === 'fatal') {
+      winner = a;
+      abortOthers(a);
+      break;
+    }
     winner = a;                                      // win, passthrough, empty
     cancelledParallel = live.size;
     if (live.size) trace(`attempt ${a.n} won, ${live.size} parallel attempt(s) cancelled`);
@@ -1527,7 +1693,7 @@ async function handleHttp(req, res) {
   if (w.type === 'fatal') {
     summary.outcome = 'failed';
     summary.error_code = w.reason;
-    return sendJsonError(res, 503, 'relay: ' + w.reason);
+    return sendJsonError(res, 503, 'relay: ' + w.reason, countResponseBytes);
   }
   summary.upstream_request_id = w.requestId;
   summary.won_attempt = w.n;
@@ -1538,7 +1704,7 @@ async function handleHttp(req, res) {
     copyHeaders(w.r, res, isModelCall(req) ? summary : null);
     summary.outcome = w.r.status >= 400 ? 'failed' : 'completed';
     if (summary.outcome === 'failed') summary.error_code = errorCode(w.errJ, `http_${w.r.status}`);
-    res.end(w.txt);
+    endResponse(w.txt);
     return;
   }
   if (w.type === 'ended') {
@@ -1546,13 +1712,13 @@ async function handleHttp(req, res) {
     copyHeaders(w.r, res, isModelCall(req) ? summary : null);
     observeSse(w.rest);
     summary.outcome ??= isModelCall(req) ? (w.rest.length ? 'upstream_incomplete' : 'upstream_empty') : 'completed';
-    res.end(w.rest);
+    endResponse(w.rest);
     return;
   }
   if (w.type === 'empty') {
     summary.outcome = isModelCall(req) ? 'upstream_empty' : 'completed';
     copyHeaders(w.r, res, isModelCall(req) ? summary : null);
-    res.end();
+    endResponse();
     return;
   }
   if (w.type === 'passthrough') {
@@ -1576,7 +1742,7 @@ async function handleHttp(req, res) {
     summary.outcome = 'completed';
     capture?.complete();
     trace(`attempt ${w.n}: ${req.method} ${summary.path} ${bytes}B streamed through`);
-    res.end();
+    endResponse();
     return;
   }
 
@@ -1668,9 +1834,21 @@ server.listen(PORT, '127.0.0.1', () => {
   log(`relay listening on 127.0.0.1:${PORT} pid=${process.pid} directKeepAlive=${directAgent ? keepAliveMs + 'ms' : 'builtin'} up=${UP.href}${PROXY_SAFE ? ' proxy=' + PROXY_SAFE : ''} suppressModelsEtag=${SUPPRESS_MODELS_ETAG} gzipPost=${GZIP_POST} maxRpm=${MAX_RPM} headersTimeout=${HEADER_TIMEOUT}s attemptTimeout=${ATTEMPT_TIMEOUT}s preludeIdle=${PRELUDE_IDLE ? PRELUDE_IDLE + 's' : 'off'} modelsTtl=${MODELS_TTL}s max=${MAX} hold=${HOLD}s idle=${IDLE ? IDLE + 's' : 'off'} rotateEvery=${ROTATE ? ROTATE_EVERY : 'off'} respectRetryAfter=${RESPECT_AFTER} retryBurst=${RETRY_BURST} parallel=${PARALLEL}${PARALLEL > 1 || HEDGE_RPM ? ' hedgeDelay=' + HEDGE_DELAY + 'ms' : ''} hedgeRpm=${HEDGE_RPM || 'off'} hedgeAfter=${HEDGE_AFTER} hedgeBefore=${HEDGE_BEFORE ? HEDGE_BEFORE + 'ms' : 'off'}`);
 });
 process.on('exit', () => {
+  flushLogsSync();
   telemetry?.close();
   try { if (fs.readFileSync(PIDFILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PIDFILE); } catch {}
 });
+let shuttingDown = false;
+const shutdown = (sig) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log(`received ${sig}, shutting down`);
+  try { telemetry?.close(); } catch {}
+  try { server.close(); } catch {}
+  process.exit(0);
+};
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 // EADDRINUSE: another relay already owns the port — exit 0 so the supervisor loop does not respawn
 server.on('error', (e) => { log('server error: ' + e.code); if (e.code === 'EADDRINUSE') process.exit(0); });
 
